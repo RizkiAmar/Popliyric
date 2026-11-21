@@ -1,4 +1,143 @@
 (async function PopliyricExtension() {
+  // ---------------------------------------------------------------------------
+  // Spicy Lyrics parser (pure functions, no DOM). Times in the API are seconds;
+  // the internal model uses milliseconds:
+  //   line = { start, end, text, words: [{ text, start, end, parts }], opposite, background? }
+  // `parts` keeps each syllable's timing so long notes wipe at their own pace.
+  // ---------------------------------------------------------------------------
+  const SPICY_PROVIDER_LABELS = { spicy_lyrics: "Spicy Lyrics (community)", apple_music: "Apple Music", spotify: "Spotify" };
+
+  function secondsToMs(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value * 1000) : null;
+  }
+
+  // Keeps well-formed syllables in time order; broken ones are dropped.
+  function parseSyllables(syllables) {
+    if (!Array.isArray(syllables)) return [];
+    const clean = [];
+    for (const syllable of syllables) {
+      if (!syllable || typeof syllable !== "object" || typeof syllable.Text !== "string") continue;
+      const text = syllable.Text.trim();
+      const start = secondsToMs(syllable.StartTime);
+      const end = secondsToMs(syllable.EndTime);
+      if (!text || start === null || end === null || end < start) continue;
+      if (clean.length && start < clean[clean.length - 1].start) continue;
+      // IsPartOfWord = true: this syllable continues into the next one without a space.
+      clean.push({ text, start, end, joinsNext: syllable.IsPartOfWord === true && !/\s$/.test(syllable.Text) });
+    }
+    return clean;
+  }
+
+  function syllablesToWords(syllables) {
+    const words = [];
+    let current = null;
+    syllables.forEach((syllable, index) => {
+      if (!current) current = { text: "", start: syllable.start, end: syllable.end, parts: [] };
+      current.text += syllable.text;
+      current.end = Math.max(current.end, syllable.end);
+      current.parts.push({ start: syllable.start, end: syllable.end, length: syllable.text.length });
+      if (!syllable.joinsNext || index === syllables.length - 1) {
+        words.push(current);
+        current = null;
+      }
+    });
+    words.forEach((word, index) => { if (index < words.length - 1) word.text += " "; });
+    return words;
+  }
+
+  function parseSpicyLine(item) {
+    if (!item || typeof item !== "object") return null;
+    if (item.Type !== undefined && item.Type !== "Vocal") return null;
+    // Use syllable times, not Lead.StartTime: with background vocals the line
+    // start can be earlier than the first lead syllable.
+    const words = syllablesToWords(parseSyllables(item.Lead?.Syllables));
+    if (!words.length) return null;
+    const background = [];
+    if (Array.isArray(item.Background)) {
+      for (const group of item.Background) {
+        const groupWords = syllablesToWords(parseSyllables(group?.Syllables));
+        if (!groupWords.length) continue;
+        if (background.length) background[background.length - 1].text += " ";
+        background.push(...groupWords);
+      }
+      background.sort((left, right) => left.start - right.start);
+    }
+    const line = {
+      start: words[0].start,
+      end: Math.max(...words.map((word) => word.end)),
+      text: words.map((word) => word.text).join(""),
+      words,
+      opposite: item.OppositeAligned === true
+    };
+    if (background.length) line.background = background;
+    return line;
+  }
+
+  function safeLinkUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+      const url = new URL(value.trim());
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function parseSpicyCredits(body) {
+    const writers = Array.isArray(body.SongWriters)
+      ? body.SongWriters.filter((name) => typeof name === "string" && name.trim()).map((name) => name.trim())
+      : [];
+    const source = typeof body.source === "string" ? body.source.trim() : "";
+    const attribution = body.UploadAttribution && typeof body.UploadAttribution === "object" ? body.UploadAttribution : body;
+    const person = (value) => {
+      if (!value || typeof value !== "object") return null;
+      const username = typeof value.username === "string" ? value.username.trim() : "";
+      return username ? { username, url: safeLinkUrl(value.url) } : null;
+    };
+    const isCommunity = source === "spicy_lyrics";
+    return {
+      writers,
+      source,
+      provider: source ? (SPICY_PROVIDER_LABELS[source] || source) : "",
+      maker: isCommunity ? person(attribution.Maker || attribution.maker) : null,
+      uploader: isCommunity ? person(attribution.Uploader || attribution.uploader) : null
+    };
+  }
+
+  // Returns { ok: true, lines, credits } for valid syllable data, otherwise
+  // { ok: false, reason } so the caller can fall back to Spotify's lyrics.
+  function parseSpicyLyrics(payload) {
+    if (!payload || typeof payload !== "object") return { ok: false, reason: "not-object" };
+    if (payload.Status !== undefined && payload.Status !== 200) return { ok: false, reason: "status" };
+    const body = payload.Body;
+    if (!body || typeof body !== "object") return { ok: false, reason: "no-body" };
+    if (body.Type !== "Syllable") return { ok: false, reason: "not-syllable" };
+    if (!Array.isArray(body.Content)) return { ok: false, reason: "no-content" };
+    const lines = body.Content.map(parseSpicyLine).filter(Boolean).sort((left, right) => left.start - right.start);
+    if (!lines.length) return { ok: false, reason: "empty" };
+    return { ok: true, lines, credits: parseSpicyCredits(body) };
+  }
+
+  // Shape summary for diagnostics: structure only, never lyric text or keys.
+  function describeResponseShape(payload) {
+    if (!payload || typeof payload !== "object") return { type: typeof payload };
+    const body = payload.Body && typeof payload.Body === "object" ? payload.Body : null;
+    return {
+      Status: payload.Status,
+      Type: payload.Type,
+      keys: Object.keys(payload).slice(0, 12),
+      bodyType: body?.Type,
+      bodyKeys: body ? Object.keys(body).slice(0, 20) : null,
+      contentLength: Array.isArray(body?.Content) ? body.Content.length : null
+    };
+  }
+
+  // Node (unit tests): expose the pure parser and stop before touching the DOM.
+  if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS };
+    return;
+  }
+
   const LYRICS_HOST = "https://spclient.wg.spotify.com/color-lyrics/v2";
   const DEFAULT_ACCENT = "#7c8493";
   const DEFAULT_SURFACE = "#17191f";
