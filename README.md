@@ -6,8 +6,9 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 
 - **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays, softly lit against the background), the current lyric line in the middle, and an expand button. Long lines shrink to fit or scroll with the highlight instead of being cut off.
 - **Expanded view:** large artwork, a **Next** chip showing the upcoming track, a glass **Lyrics** panel that follows the current line, and a bottom bar with title, artist, Previous, Play/Pause, Next, and playback progress.
-- Synchronized lyrics with a vertical highlight that follows the current line; unsynchronized lyrics are shown without it.
-- Title and artist when Spotify does not provide lyrics.
+- **Word-by-word lyrics** (karaoke): when word-timed lyrics are available, each word fills from left to right as it is sung, in both the pill and the expanded view. Background vocals appear as a smaller line in the expanded view, and lines sung by a second voice are aligned to the right.
+- Line-synchronized lyrics with a vertical highlight when only line timing is available; unsynchronized lyrics are shown without it.
+- Title and artist when no lyrics are available.
 - A background gradient built from two or three colors of the album artwork, kept dark enough for readable white text.
 - Respects the system **reduce motion** setting (the vinyl stops spinning and transitions are skipped).
 
@@ -58,6 +59,28 @@ spicetify apply
 5. Use the playback controls in the expanded view.
 6. Select the Popliyric button again or close the PiP window to dismiss the player.
 
+## Lyric sources
+
+Popliyric tries these sources in order and moves on silently when one has nothing for the track:
+
+1. **[Spicy Lyrics](https://spicylyrics.org/) API v1**: word-timed lyrics.
+2. **Spotify's lyrics** (Color Lyrics): line-timed or unsynchronized lyrics.
+3. **Track information**: title and artist when neither source has lyrics.
+
+Spicy Lyrics responses are cached on your computer per track (in memory and IndexedDB) for up to 30 days. A track without word-timed lyrics is checked again after 10 minutes. Popliyric does not offer any way to export, download, or copy lyrics.
+
+### Attribution
+
+When word-timed lyrics are shown, the last item in the expanded lyrics list credits the song writers, the community members who made and uploaded the lyrics (for community lyrics), and the provider reported by Spicy Lyrics. Popliyric is not affiliated with Spicy Lyrics.
+
+### Spicy Lyrics key (for maintainers and forks)
+
+Popliyric sends a Spicy Lyrics **publishable** key (`sl_pk_...`) with each request. Publishable keys are public by design. The key is the `SPICY_PUBLISHABLE_KEY` constant near the top of `popliyric.js`:
+
+- To use your own key, replace the value with your publishable key.
+- To turn Spicy Lyrics off, set it to an empty string; Popliyric then uses Spotify's lyrics only.
+- Never put a secret key (`sl_sk_...`) in the extension. Popliyric ignores secret keys and logs a warning.
+
 ## Requirements
 
 - Spotify desktop.
@@ -78,8 +101,9 @@ spicetify apply
 
 **Lyrics are missing or the highlight does not move**
 
-- Spotify may not provide lyrics for the selected track. Popliyric shows track details when lyrics are unavailable.
-- The vertical highlight requires timed lyrics. Unsynchronized lyrics are shown without it.
+- Neither Spicy Lyrics nor Spotify may have lyrics for the selected track. Popliyric shows track details when lyrics are unavailable.
+- Word-by-word highlighting needs word-timed lyrics from Spicy Lyrics. Otherwise Popliyric highlights whole lines, and unsynchronized lyrics are shown without a highlight.
+- Open Spotify's developer tools (`spicetify enable-devtools`, then Ctrl+Shift+I) and filter the console for `Popliyric` to see which source answered and why a source was skipped.
 
 **The player does not change size when expanding**
 
@@ -91,18 +115,28 @@ spicetify apply
 
 ## Known limitations
 
-- Lyrics depend on Spotify's Color Lyrics service, which Spotify may change or make unavailable.
+- Lyrics depend on the Spicy Lyrics API and Spotify's Color Lyrics service, which their operators may change, rate-limit, or make unavailable. Word-timed lyrics are community-made and not available for every track.
+- Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
 - Document Picture-in-Picture behavior, including window placement and resizing, is controlled by Spotify's embedded browser and may vary between versions.
 - The floating player must be opened with a click. It does not reproduce a desktop app's native hover behavior.
 
 ## Credits and license
 
-Popliyric is built for [Spicetify](https://spicetify.app/) and uses Spotify's playback and lyric services. See [LICENSE](LICENSE) for the MIT License.
+Popliyric is built for [Spicetify](https://spicetify.app/), uses Spotify's playback and lyric services, and uses word-timed lyrics from the [Spicy Lyrics](https://spicylyrics.org/) API. See [LICENSE](LICENSE) for the MIT License.
+
+## Tests
+
+The Spicy Lyrics parser has unit tests that use invented lyrics. They need Node.js 18 or later and no install step:
+
+```powershell
+node --test tests/
+```
 
 ## Project structure
 
 ```text
 popliyric.js       Spicetify extension
+tests/             Parser unit tests and invented fixtures
 manifest.json      Marketplace metadata
 preview.svg        Illustrative player preview
 README.md          User guide
