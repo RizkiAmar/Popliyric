@@ -1063,6 +1063,8 @@
       list.dataset.uri = listKey;
       list.parentElement.scrollTop = 0;
       list.replaceChildren(...state.lyrics.map((line, index) => buildLyricLine(doc, line, index, wordMode)));
+      const credits = wordMode ? buildCredits(doc, state.lyricsCredits) : null;
+      if (credits) list.append(credits);
       state.activeIndex = -1;
       karaoke.dirty = true;
       karaoke.lastPosition = null;
@@ -1115,6 +1117,52 @@
       span.textContent = word.text;
       return span;
     }));
+  }
+
+  // Attribution required by the Spicy Lyrics terms: always the last item of the
+  // lyrics list. Names only (no avatars); empty rows are not rendered.
+  function buildCredits(doc, credits) {
+    if (!credits) return null;
+    const rows = [];
+    const addRow = (label, value) => {
+      const row = doc.createElement("div");
+      row.className = "credit-row";
+      row.append(label, value);
+      rows.push(row);
+    };
+    if (credits.writers?.length) addRow("Written by: ", credits.writers.join(", "));
+    if (credits.maker) addRow("Made by: ", creditName(doc, credits.maker));
+    if (credits.uploader) addRow("Uploaded by: ", creditName(doc, credits.uploader));
+    if (credits.provider) addRow("Provider: ", credits.provider);
+    if (!rows.length) return null;
+    const box = doc.createElement("div");
+    box.className = "lyric-credits";
+    box.append(...rows);
+    return box;
+  }
+
+  function creditName(doc, person) {
+    if (!person.url) return person.username;
+    const link = doc.createElement("a");
+    link.href = person.url;
+    link.textContent = person.username;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openExternalLink(person.url);
+    });
+    return link;
+  }
+
+  // Opened from Spotify's main window, which hands new windows to the system
+  // browser; a popup from the PiP document could stay inside Spotify.
+  function openExternalLink(url) {
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (error) {
+      console.warn("[Popliyric] Could not open link:", error?.message || error);
+    }
   }
 
   function buildLyricLine(doc, line, index, wordMode) {
@@ -1586,6 +1634,9 @@
           .lyric-line.opposite { padding-left: 0; padding-right: 12px; text-align: right; opacity: .85; }
           .lyric-line.opposite.active { opacity: 1; }
           .lyric-line.opposite.active::before { left: auto; right: 0; }
+          .lyric-credits { margin-top: 16px; padding-left: 12px; color: #ffffff8c; font-size: 10.5px; line-height: 1.5; overflow-wrap: break-word; }
+          .lyric-credits a { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+          .lyric-credits a:hover { color: #fff; }
           .state-message { flex: 1; display: flex; align-items: center; justify-content: center; color: #d3e0e6; font-size: 13px; text-align: center; }
           .track-fallback { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; }
           .fallback-label { color: #bfeaff; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
