@@ -570,6 +570,129 @@
       cancelAnimationFrame(state.wipeFrame);
       state.wipeFrame = 0;
     }
+    if (karaoke.frame) {
+      try { karaoke.frameWindow?.cancelAnimationFrame(karaoke.frame); } catch (_) {}
+      karaoke.frame = 0;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Word-by-word karaoke. Each word is a span with a --w custom property that
+  // positions a soft-edged horizontal gradient. Per frame only the word being
+  // sung changes; earlier words are set to full once and later words stay grey.
+  // Frames run on the PiP window's own requestAnimationFrame so the effect keeps
+  // running while Spotify's main window is minimized.
+  // ---------------------------------------------------------------------------
+  const KARAOKE_FULL = "110%";
+  const KARAOKE_SEEK_MS = 1200;
+  const karaoke = { frame: 0, frameWindow: null, targets: [], dirty: true, lastPosition: null };
+
+  function isWordMode() {
+    return state.lyricsWordSynced && state.lyricsSynced && state.lyrics.length > 0 && Array.isArray(state.lyrics[0]?.words);
+  }
+
+  // Interpolated position: last value from Spotify plus local elapsed time.
+  // Small backward corrections are held to avoid words flickering back; a jump
+  // of more than KARAOKE_SEEK_MS counts as a seek and resets word progress.
+  function karaokePosition() {
+    const raw = state.positionMs + (state.isPlaying ? performance.now() - state.playbackAnchor : 0);
+    const last = karaoke.lastPosition;
+    let position = raw;
+    if (last !== null) {
+      const delta = raw - last;
+      if (Math.abs(delta) > KARAOKE_SEEK_MS) resetKaraokeTargets();
+      else if (state.isPlaying && delta < 0 && delta > -250) position = last;
+    }
+    karaoke.lastPosition = position;
+    return position;
+  }
+
+  function resetKaraokeTargets() {
+    for (const target of karaoke.targets) {
+      for (const span of target.spans) span.style.removeProperty("--w");
+      target.cursor = -1;
+      target.done = -1;
+    }
+  }
+
+  function collectKaraokeTargets() {
+    resetKaraokeTargets();
+    karaoke.targets = [];
+    karaoke.dirty = false;
+    const win = state.pipWindow;
+    const line = state.lyrics[state.activeIndex];
+    if (!win || win.closed || !line?.words) return;
+    const doc = win.document;
+    const add = (spans, words) => {
+      if (words?.length && spans.length === words.length) karaoke.targets.push({ spans: [...spans], words, cursor: -1, done: -1 });
+    };
+    const preview = doc.getElementById("small-primary");
+    if (preview?.classList.contains("word-mode")) add(preview.querySelectorAll(".word"), line.words);
+    const activeLine = doc.querySelector(`#lyrics-list .lyric-line[data-index="${state.activeIndex}"]`);
+    if (activeLine) {
+      add(activeLine.querySelectorAll(".lyric-lead .word"), line.words);
+      add(activeLine.querySelectorAll(".lyric-bg .word"), line.background);
+    }
+    resetKaraokeTargets();
+  }
+
+  // Share of the word that has been sung, following each syllable's own timing.
+  function wordProgress(word, position) {
+    if (position >= word.end) return 1;
+    if (position <= word.start) return 0;
+    const parts = word.parts?.length ? word.parts : [{ start: word.start, end: word.end, length: 1 }];
+    const total = parts.reduce((sum, part) => sum + part.length, 0) || 1;
+    let sung = 0;
+    for (const part of parts) {
+      if (position >= part.end) { sung += part.length; continue; }
+      if (position > part.start) sung += part.length * (position - part.start) / Math.max(1, part.end - part.start);
+      break;
+    }
+    return Math.min(1, sung / total);
+  }
+
+  function updateKaraokeTarget(target, position, reduceMotion) {
+    const { spans, words } = target;
+    let index = target.cursor;
+    if (index >= words.length || (index >= 0 && words[index].start > position)) {
+      // Moved backwards (seek): clear the line and recompute from the start.
+      for (const span of spans) span.style.removeProperty("--w");
+      index = -1;
+      target.done = -1;
+    }
+    while (index + 1 < words.length && words[index + 1].start <= position) index += 1;
+    for (let previous = target.done + 1; previous < index; previous += 1) spans[previous].style.setProperty("--w", KARAOKE_FULL);
+    target.done = Math.max(target.done, index - 1);
+    if (index >= 0) {
+      const progress = reduceMotion ? 1 : wordProgress(words[index], position);
+      spans[index].style.setProperty("--w", `${(progress * 120 - 10).toFixed(1)}%`);
+    }
+    target.cursor = index;
+  }
+
+  function applyWordWipe() {
+    const win = state.pipWindow;
+    if (!win || win.closed) return;
+    if (karaoke.dirty) collectKaraokeTargets();
+    const position = karaokePosition();
+    const reduceMotion = Boolean(win.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    for (const target of karaoke.targets) updateKaraokeTarget(target, position, reduceMotion);
+    if (state.isPlaying && !karaoke.frame) {
+      karaoke.frameWindow = win;
+      karaoke.frame = win.requestAnimationFrame(karaokeFrame);
+    }
+  }
+
+  function karaokeFrame() {
+    karaoke.frame = 0;
+    const win = state.pipWindow;
+    if (!win || win.closed || !isWordMode() || !state.isPlaying) return;
+    // Switch lines from the frame loop so a new line appears with its first word.
+    if (getCurrentIndex(karaokePosition()) !== state.activeIndex) {
+      renderLyricMode();
+      return;
+    }
+    applyWordWipe();
   }
 
   function cacheArtworkColor(url, color) {
@@ -589,7 +712,14 @@
       if (positionMs >= start) active = index;
       else break;
     }
-    return active < 0 ? 0 : active;
+    active = active < 0 ? 0 : active;
+    // Word-synced lyrics: stay on the current line during small position
+    // corrections around a line boundary instead of flickering back.
+    const current = state.lyrics[state.activeIndex];
+    if (isWordMode() && current && active === state.activeIndex - 1 && positionMs > current.start - 300) {
+      return state.activeIndex;
+    }
+    return active;
   }
 
   function getLineEnd(index) {
@@ -612,6 +742,10 @@
   function applyWipe() {
     const win = state.pipWindow;
     if (!win || win.closed) return;
+    if (isWordMode()) {
+      applyWordWipe();
+      return;
+    }
     const progress = currentWipeProgress();
     const preview = win.document.getElementById("small-primary");
     const activeLine = win.document.querySelector(".lyric-line.active");
@@ -896,11 +1030,6 @@
 
     const track = state.track;
     if (track) {
-      doc.getElementById("small-primary").textContent = hasLyrics
-        ? (state.lyricsSynced
-          ? state.lyrics[state.activeIndex]?.text || "Lyrics will appear here"
-          : state.lyrics[0]?.text || "Lyrics are not synchronized")
-        : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
       const secondary = doc.getElementById("small-secondary");
       secondary.textContent = hasLyrics || isLoading ? "" : [track.artist, track.album].filter(Boolean).join(" · ");
       secondary.hidden = hasLyrics || isLoading;
@@ -909,7 +1038,6 @@
       doc.getElementById("small-title").textContent = track.title || "Loading track…";
       doc.getElementById("fallback-album").textContent = track.album ? `From ${track.album}` : "";
     } else {
-      doc.getElementById("small-primary").textContent = "No track playing";
       doc.getElementById("small-title").textContent = "No track playing";
       doc.getElementById("small-secondary").textContent = "";
       doc.getElementById("small-secondary").hidden = true;
@@ -924,31 +1052,91 @@
       // Forget the rendered track so a later retry for the same URI rebuilds the lines.
       delete list.dataset.uri;
       state.activeIndex = -1;
+      renderPillText(doc, track, hasLyrics, isLoading, false);
       return;
     }
+    const wordMode = isWordMode();
     list.classList.toggle("unsynced", !state.lyricsSynced);
-    if (list.dataset.uri !== state.trackUri) {
-      list.dataset.uri = state.trackUri;
+    list.classList.toggle("word-mode", wordMode);
+    const listKey = `${state.trackUri}|${wordMode ? "word" : "line"}`;
+    if (list.dataset.uri !== listKey) {
+      list.dataset.uri = listKey;
       list.parentElement.scrollTop = 0;
-      list.replaceChildren(...state.lyrics.map((line, index) => {
-        const element = doc.createElement("div");
-        element.className = "lyric-line";
-        element.dataset.index = String(index);
-        element.textContent = line.text;
-        return element;
-      }));
+      list.replaceChildren(...state.lyrics.map((line, index) => buildLyricLine(doc, line, index, wordMode)));
       state.activeIndex = -1;
+      karaoke.dirty = true;
+      karaoke.lastPosition = null;
     }
 
-    const active = state.lyricsSynced ? getCurrentIndex(state.positionMs) : -1;
+    const active = state.lyricsSynced ? getCurrentIndex(wordMode ? karaokePosition() : state.positionMs) : -1;
     if (active !== state.activeIndex) {
       state.activeIndex = active;
       list.querySelectorAll(".lyric-line").forEach((line, index) => {
         line.classList.toggle("active", index === active);
       });
+      karaoke.dirty = true;
       if (active >= 0 && state.expanded) scrollActiveLine(true);
     }
+    renderPillText(doc, track, hasLyrics, isLoading, wordMode);
     applyWipe();
+  }
+
+  // Compact view text: the active line (as word spans when word-synced), a
+  // loading notice, or the track title for the track-information view.
+  function renderPillText(doc, track, hasLyrics, isLoading, wordMode) {
+    const preview = doc.getElementById("small-primary");
+    const line = state.lyricsSynced ? state.lyrics[state.activeIndex] : null;
+    const useWords = Boolean(track && hasLyrics && wordMode && line?.words);
+    preview.classList.toggle("word-mode", useWords);
+    preview.classList.toggle("opposite", useWords && line.opposite);
+    if (useWords) {
+      const key = `${state.trackUri}|${state.activeIndex}`;
+      if (preview.dataset.lineKey !== key) {
+        preview.dataset.lineKey = key;
+        buildWordSpans(doc, preview, line.words);
+        karaoke.dirty = true;
+      }
+      return;
+    }
+    delete preview.dataset.lineKey;
+    preview.textContent = !track
+      ? "No track playing"
+      : hasLyrics
+        ? (state.lyricsSynced
+          ? line?.text || "Lyrics will appear here"
+          : state.lyrics[0]?.text || "Lyrics are not synchronized")
+        : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
+  }
+
+  function buildWordSpans(doc, container, words) {
+    container.replaceChildren(...words.map((word) => {
+      const span = doc.createElement("span");
+      span.className = "word";
+      span.textContent = word.text;
+      return span;
+    }));
+  }
+
+  function buildLyricLine(doc, line, index, wordMode) {
+    const element = doc.createElement("div");
+    element.className = "lyric-line";
+    element.dataset.index = String(index);
+    if (!wordMode || !line.words) {
+      element.textContent = line.text;
+      return element;
+    }
+    element.classList.toggle("opposite", line.opposite);
+    const lead = doc.createElement("span");
+    lead.className = "lyric-lead";
+    buildWordSpans(doc, lead, line.words);
+    element.append(lead);
+    if (line.background?.length) {
+      const background = doc.createElement("span");
+      background.className = "lyric-bg";
+      buildWordSpans(doc, background, line.background);
+      element.append(background);
+    }
+    return element;
   }
 
   // Centres the active line inside the lyrics panel only. scrollIntoView() could
@@ -1338,6 +1526,11 @@
           .lyric-viewport { width: 100%; max-height: 54px; overflow: hidden; }
           .lyric-preview { width: 100%; font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
+          /* Word-by-word karaoke: --w moves a gradient with a soft 20% edge across
+             each word (-10% = not sung yet, 110% = fully sung). */
+          .lyric-preview.word-mode { background: none; }
+          .lyric-preview.word-mode.opposite { opacity: .85; }
+          .lyric-preview.word-mode .word, #lyrics-list.word-mode .lyric-line.active .word { background-image: linear-gradient(90deg, #fff calc(var(--w, -10%) - 10%), #ffffff73 calc(var(--w, -10%) + 10%)); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
           #island[data-mode="track-info"] .fallback-copy { display: block; }
           #island[data-mode="track-info"] .lyric-viewport { display: none; }
@@ -1387,6 +1580,12 @@
           .lyric-line.active { font-size: 15px; font-weight: 700; line-height: 1.3; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-line.active.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .lyric-line.active::before { content: ""; position: absolute; left: 0; top: 1px; bottom: 1px; width: 3px; border-radius: 2px; background: #6fdcff; }
+          #lyrics-list.word-mode .lyric-line.active { background: none; color: #fff; -webkit-text-fill-color: currentColor; }
+          .lyric-lead { display: block; }
+          .lyric-bg { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 500; line-height: 1.3; opacity: .7; }
+          .lyric-line.opposite { padding-left: 0; padding-right: 12px; text-align: right; opacity: .85; }
+          .lyric-line.opposite.active { opacity: 1; }
+          .lyric-line.opposite.active::before { left: auto; right: 0; }
           .state-message { flex: 1; display: flex; align-items: center; justify-content: center; color: #d3e0e6; font-size: 13px; text-align: center; }
           .track-fallback { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; }
           .fallback-label { color: #bfeaff; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
