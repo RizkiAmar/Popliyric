@@ -77,7 +77,7 @@ When word-timed lyrics are shown, the last item in the expanded lyrics list cred
 
 Popliyric sends a Spicy Lyrics **publishable** key (`sl_pk_...`) with each request. Publishable keys are public by design. The key is the `SPICY_PUBLISHABLE_KEY` constant near the top of `popliyric.js`:
 
-- To use your own key, replace the value with your publishable key.
+- To use your own key, replace the value with your publishable key, and add `https://xpui.app.spotify.com` (the origin of Spotify desktop) to the key's origin allowlist in the Spicy Lyrics dashboard. Without it the API answers `403 origin_not_allowed` and Popliyric uses Spotify's lyrics.
 - To turn Spicy Lyrics off, set it to an empty string; Popliyric then uses Spotify's lyrics only.
 - Never put a secret key (`sl_sk_...`) in the extension. Popliyric ignores secret keys and logs a warning.
 
