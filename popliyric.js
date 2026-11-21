@@ -139,6 +139,16 @@
   }
 
   const LYRICS_HOST = "https://spclient.wg.spotify.com/color-lyrics/v2";
+  // Spicy Lyrics publishable key (sl_pk_...). It is public by design. Never put a
+  // secret key (sl_sk_...) in this file. Leave empty to skip Spicy Lyrics and use
+  // Spotify's line-synced lyrics only.
+  const SPICY_PUBLISHABLE_KEY = "sl_pk_0ZVkYkZz2K6AfeM4VzGY2AqPrRbYBwm1BWCSQJjZRi8";
+  const SPICY_API = "https://api.spicylyrics.org/v1/lyrics/";
+  const SPICY_TIMEOUT_MS = 5_000;
+  const SPICY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const SPICY_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+  const SPICY_STORED_LIMIT = 100;
+  const SPICY_MEMORY_LIMIT = 40;
   const DEFAULT_ACCENT = "#7c8493";
   const DEFAULT_SURFACE = "#17191f";
   const PILL_SIZE = { width: 390, height: 82 };
@@ -173,6 +183,8 @@
     lyrics: [],
     lyricsStatus: "missing",
     lyricsSynced: false,
+    lyricsWordSynced: false,
+    lyricsCredits: null,
     lyricsRequestInFlight: false,
     requestVersion: 0,
     lastLyricsAttemptAt: 0,
@@ -374,6 +386,183 @@
       console.warn("[Popliyric] Authenticated lyrics retry failed:", error?.message || error);
       return { lines: [], synced: false };
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Spicy Lyrics: fetch with cache. Positive results are kept for up to 30 days
+  // in memory and IndexedDB; "no word-synced lyrics" is remembered for 10
+  // minutes in memory only. Concurrent requests for a track share one fetch.
+  // ---------------------------------------------------------------------------
+  const spicyMemory = new Map();
+  const spicyInFlight = new Map();
+  let spicyBlockedUntil = 0;
+  let spicyDbPromise = null;
+  let spicyKeyWarningShown = false;
+
+  function spicyKeyUsable() {
+    const key = typeof SPICY_PUBLISHABLE_KEY === "string" ? SPICY_PUBLISHABLE_KEY.trim() : "";
+    if (/^sl_sk_/i.test(key)) {
+      if (!spicyKeyWarningShown) console.warn("[Popliyric] A secret Spicy Lyrics key was found and is ignored. Use a publishable key (sl_pk_...).");
+      spicyKeyWarningShown = true;
+      return false;
+    }
+    return /^sl_pk_[A-Za-z0-9_-]{16,}$/.test(key);
+  }
+
+  function rememberSpicy(trackId, entry) {
+    spicyMemory.delete(trackId);
+    spicyMemory.set(trackId, entry);
+    while (spicyMemory.size > SPICY_MEMORY_LIMIT) spicyMemory.delete(spicyMemory.keys().next().value);
+  }
+
+  function openSpicyDb() {
+    if (spicyDbPromise) return spicyDbPromise;
+    spicyDbPromise = new Promise((resolve) => {
+      try {
+        const request = indexedDB.open("popliyric", 1);
+        request.onupgradeneeded = () => {
+          const store = request.result.createObjectStore("spicy", { keyPath: "trackId" });
+          store.createIndex("savedAt", "savedAt");
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+        request.onblocked = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return spicyDbPromise;
+  }
+
+  function idbResult(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async function readStoredSpicy(trackId) {
+    const db = await openSpicyDb();
+    if (!db) return null;
+    try {
+      return (await idbResult(db.transaction("spicy").objectStore("spicy").get(trackId))) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function deleteStoredSpicy(trackId) {
+    const db = await openSpicyDb();
+    if (!db) return;
+    try { await idbResult(db.transaction("spicy", "readwrite").objectStore("spicy").delete(trackId)); } catch (_) {}
+  }
+
+  async function writeStoredSpicy(entry) {
+    const db = await openSpicyDb();
+    if (!db) return;
+    try {
+      const store = db.transaction("spicy", "readwrite").objectStore("spicy");
+      await idbResult(store.put(entry));
+      let excess = (await idbResult(store.count())) - SPICY_STORED_LIMIT;
+      if (excess <= 0) return;
+      // Drop the oldest entries until the store is back under its size limit.
+      const cursorRequest = store.index("savedAt").openCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor || excess <= 0) return;
+        cursor.delete();
+        excess -= 1;
+        cursor.continue();
+      };
+    } catch (error) {
+      console.warn("[Popliyric] Could not store Spicy Lyrics cache:", error?.message || error);
+    }
+  }
+
+  async function requestSpicyLyrics(trackId) {
+    const stored = await readStoredSpicy(trackId);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= SPICY_CACHE_TTL_MS) {
+      rememberSpicy(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(trackId);
+    if (Date.now() < spicyBlockedUntil) return null;
+
+    const rememberMissing = () => rememberSpicy(trackId, { trackId, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${SPICY_API}${encodeURIComponent(trackId)}`, {
+        headers: { Authorization: `Bearer ${SPICY_PUBLISHABLE_KEY.trim()}` },
+        signal: controller.signal
+      });
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        spicyBlockedUntil = Date.now() + (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000);
+        console.warn("[Popliyric] Spicy Lyrics rate limit reached; using Spotify lyrics for now.");
+        return null;
+      }
+      if (response.status === 401 || response.status === 403) {
+        spicyBlockedUntil = Date.now() + 30 * 60 * 1000;
+        console.warn(`[Popliyric] Spicy Lyrics rejected the publishable key (HTTP ${response.status}); using Spotify lyrics.`);
+        return null;
+      }
+      if (response.status === 404) {
+        rememberMissing();
+        return null;
+      }
+      if (!response.ok) {
+        console.warn("[Popliyric] Spicy Lyrics responded with HTTP", response.status);
+        return null;
+      }
+      let payload = null;
+      try { payload = await response.json(); } catch (_) {
+        console.warn("[Popliyric] Spicy Lyrics returned a response that is not JSON; using Spotify lyrics.");
+        rememberMissing();
+        return null;
+      }
+      const parsed = parseSpicyLyrics(payload);
+      if (!parsed.ok) {
+        if (parsed.reason !== "empty") {
+          console.warn(`[Popliyric] Unrecognised Spicy Lyrics response (${parsed.reason}); using Spotify lyrics.`, describeResponseShape(payload));
+        }
+        rememberMissing();
+        return null;
+      }
+      const entry = { trackId, savedAt: Date.now(), ttl: SPICY_CACHE_TTL_MS, data: { lines: parsed.lines, credits: parsed.credits } };
+      rememberSpicy(trackId, entry);
+      writeStoredSpicy(entry);
+      return entry.data;
+    } catch (error) {
+      console.warn("[Popliyric] Spicy Lyrics request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function fetchSpicyLyrics(trackId) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !spicyKeyUsable()) return Promise.resolve(null);
+    const cached = spicyMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (spicyInFlight.has(trackId)) return spicyInFlight.get(trackId);
+    const task = requestSpicyLyrics(trackId).catch(() => null).finally(() => spicyInFlight.delete(trackId));
+    spicyInFlight.set(trackId, task);
+    return task;
+  }
+
+  // Fallback chain: Spicy Lyrics (word-synced) -> Spotify (line-synced or
+  // unsynchronized) -> track information. Spicy failures stay invisible.
+  async function fetchBestLyrics(uri) {
+    const trackId = /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri || "")?.[1];
+    if (trackId) {
+      const spicy = await fetchSpicyLyrics(trackId);
+      if (spicy?.lines?.length) {
+        return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
+      }
+    }
+    const spotify = await fetchLyrics(uri);
+    return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
   }
 
   function cancelWipeAnimation() {
@@ -903,13 +1092,15 @@
     renderAll();
     console.info("[Popliyric] Requesting track lyrics.");
 
-    fetchLyrics(uri).then((result) => {
+    fetchBestLyrics(uri).then((result) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
       state.lyricsRequestInFlight = false;
       state.lyrics = result.lines;
       state.lyricsSynced = result.synced;
+      state.lyricsWordSynced = Boolean(result.wordSynced && result.lines.length);
+      state.lyricsCredits = result.credits || null;
       state.lyricsStatus = result.lines.length ? "available" : "missing";
-      console.info("[Popliyric] Lyrics response received:", { lineCount: result.lines.length, synchronized: result.synced });
+      console.info("[Popliyric] Lyrics response received:", { source: result.source, lineCount: result.lines.length, synchronized: result.synced, wordSynced: state.lyricsWordSynced });
       renderAll();
     }).catch((error) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
