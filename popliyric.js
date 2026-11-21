@@ -504,10 +504,18 @@
       }
       if (response.status === 401 || response.status === 403) {
         spicyBlockedUntil = Date.now() + 30 * 60 * 1000;
-        console.warn(`[Popliyric] Spicy Lyrics rejected the publishable key (HTTP ${response.status}); using Spotify lyrics.`);
+        // The API explains the refusal (for example origin_not_allowed when the
+        // key's origin allowlist does not include https://xpui.app.spotify.com).
+        let reason = "";
+        try {
+          const body = (await response.json())?.Body;
+          reason = [body?.error, body?.message].filter((part) => typeof part === "string" && part).join(": ");
+        } catch (_) {}
+        console.warn(`[Popliyric] Spicy Lyrics rejected the request (HTTP ${response.status}${reason ? `, ${reason}` : ""}). Using Spotify lyrics; Spicy Lyrics is retried in 30 minutes or after restarting Spotify.`);
         return null;
       }
       if (response.status === 404) {
+        console.info("[Popliyric] Spicy Lyrics has no word-synced lyrics for this track; using Spotify lyrics.");
         rememberMissing();
         return null;
       }
