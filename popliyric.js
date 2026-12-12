@@ -959,10 +959,127 @@
     return task;
   }
 
-  // Fallback chain, all requested at once so a slow source does not delay the
-  // others: Spicy Lyrics (word) -> LRCLIB (word) -> Spotify (line) -> LRCLIB
-  // (line) -> Spotify (unsynchronized) -> LRCLIB (plain) -> track information.
-  // Failures stay invisible and are only logged.
+  // ---------------------------------------------------------------------------
+  // lrc.red: word-timed lyrics keyed by ISRC ("free to read and to download, no
+  // account"; no published rate limits). Asked only when Spicy Lyrics and
+  // LRCLIB have no word timing, to keep the load on the service low. The ISRC
+  // comes from Spotify when available; otherwise lrc.red is searched by title
+  // and artist and at most two matching candidates are tried.
+  // ---------------------------------------------------------------------------
+  const LRCRED_BASE = "https://lrc.red";
+  const LRCRED_CREDITS = { writers: [], source: "lrcred", provider: "lrc.red", providerLabel: "Karaoke lyrics provided by ", providerUrl: "https://lrc.red", maker: null, uploader: null };
+  const ISRC_PATTERN = /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/;
+  const lrcredMemory = new Map();
+  const lrcredInFlight = new Map();
+  let lrcredBlockedUntil = 0;
+
+  function rememberLrcred(trackId, entry) {
+    lrcredMemory.delete(trackId);
+    lrcredMemory.set(trackId, entry);
+    while (lrcredMemory.size > SPICY_MEMORY_LIMIT) lrcredMemory.delete(lrcredMemory.keys().next().value);
+  }
+
+  // The recording's ISRC from Spotify's track metadata, or from Spotify's own
+  // Web API through Spicetify (external_ids.isrc); empty when unavailable.
+  async function readIsrc(trackId) {
+    const metadata = Player.data?.item?.metadata || {};
+    for (const [key, value] of Object.entries(metadata)) {
+      const candidate = typeof value === "string" ? value.trim().toUpperCase() : "";
+      if (/isrc/i.test(key) && ISRC_PATTERN.test(candidate)) return candidate;
+    }
+    try {
+      const track = await Spicetify.CosmosAsync?.get?.(`https://api.spotify.com/v1/tracks/${trackId}`);
+      const isrc = String(track?.external_ids?.isrc || "").trim().toUpperCase();
+      if (ISRC_PATTERN.test(isrc)) return isrc;
+    } catch (_) {}
+    return "";
+  }
+
+  async function lrcredFetch(path, asJson) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${LRCRED_BASE}${path}`, { signal: controller.signal });
+      if (response.status === 429 || response.status === 503) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
+        lrcredBlockedUntil = Date.now() + wait + Math.random() * 2000;
+        console.warn(`[Popliyric] lrc.red is busy (HTTP ${response.status}); trying it again later.`);
+        return { status: response.status };
+      }
+      if (!response.ok) return { status: response.status };
+      return { status: 200, body: asJson ? await response.json() : await response.text() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function lrcredWordLyrics(isrc) {
+    if (!ISRC_PATTERN.test(isrc) || Date.now() < lrcredBlockedUntil) return null;
+    const file = await lrcredFetch(`/s/${encodeURIComponent(isrc)}.lyricsfile.yaml`, false);
+    if (file.status !== 200) return null;
+    const parsed = lyricsfileToLines(file.body);
+    return parsed?.wordSynced ? { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCRED_CREDITS } : null;
+  }
+
+  async function requestLrcredLyrics(trackId, track) {
+    const key = `lrcred:${trackId}`;
+    const stored = await readStoredSpicy(key);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
+      rememberLrcred(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(key);
+    if (Date.now() < lrcredBlockedUntil) return null;
+
+    const durationMs = Number(Player.getDuration?.());
+    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+    try {
+      const isrc = await readIsrc(trackId);
+      let data = isrc ? await lrcredWordLyrics(isrc) : null;
+      if (!data && Date.now() >= lrcredBlockedUntil) {
+        const query = `${track.title} ${primaryArtist(track.artist)}`.trim();
+        const search = await lrcredFetch(`/search.json?q=${encodeURIComponent(query)}`, true);
+        const hits = search.status === 200 && Array.isArray(search.body?.hits) ? search.body.hits : [];
+        const candidates = hits
+          .filter((hit) => hit && typeof hit.isrc === "string" && hit.isrc.toUpperCase() !== isrc && matchesTrack(hit, track, durationSeconds))
+          .sort((left, right) => Math.abs((left.duration || 0) - durationSeconds) - Math.abs((right.duration || 0) - durationSeconds))
+          .slice(0, 2);
+        for (const hit of candidates) {
+          data = await lrcredWordLyrics(hit.isrc.toUpperCase());
+          if (data || Date.now() < lrcredBlockedUntil) break;
+        }
+      }
+      if (!data) {
+        console.info("[Popliyric] lrc.red has no word-synced lyrics for this track.");
+        rememberLrcred(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+        return null;
+      }
+      const entry = { trackId: key, savedAt: Date.now(), ttl: SPICY_CACHE_TTL_MS, data };
+      rememberLrcred(trackId, entry);
+      writeStoredSpicy(entry);
+      return data;
+    } catch (error) {
+      console.warn("[Popliyric] lrc.red request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    }
+  }
+
+  function fetchLrcredLyrics(trackId, track) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title) return Promise.resolve(null);
+    const cached = lrcredMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (lrcredInFlight.has(trackId)) return lrcredInFlight.get(trackId);
+    const task = requestLrcredLyrics(trackId, track).catch(() => null).finally(() => lrcredInFlight.delete(trackId));
+    lrcredInFlight.set(trackId, task);
+    return task;
+  }
+
+  // Fallback chain: Spicy Lyrics (word) -> LRCLIB (word) -> lrc.red (word) ->
+  // Spotify (line) -> LRCLIB (line) -> Spotify (unsynchronized) -> LRCLIB
+  // (plain) -> track information. Spicy Lyrics, LRCLIB and Spotify are asked at
+  // once so a slow source does not delay the others; lrc.red only when the
+  // first two have no word timing. Failures stay invisible and are only logged.
   async function fetchBestLyrics(uri) {
     const trackId = /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri || "")?.[1];
     const track = state.track && state.track.uri === uri ? { ...state.track } : null;
@@ -977,6 +1094,10 @@
     }
     const lrclib = await lrclibTask;
     if (lrclib?.wordSynced) return fromLrclib(lrclib);
+    const lrcred = trackId && track ? await fetchLrcredLyrics(trackId, track) : null;
+    if (lrcred?.wordSynced) {
+      return { lines: lrcred.lines, synced: true, wordSynced: true, credits: lrcred.credits, source: "lrcred" };
+    }
     const spotify = await spotifyTask;
     if (spotify.lines.length && spotify.synced) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
     if (lrclib?.synced) return fromLrclib(lrclib);
@@ -1572,7 +1693,7 @@
     if (credits.maker) addRow("Made by: ", creditName(doc, credits.maker));
     if (credits.uploader) addRow("Uploaded by: ", creditName(doc, credits.uploader));
     if (credits.provider) {
-      addRow("Provider: ", credits.providerUrl ? creditName(doc, { username: credits.provider, url: credits.providerUrl }) : credits.provider);
+      addRow(credits.providerLabel || "Provider: ", credits.providerUrl ? creditName(doc, { username: credits.provider, url: credits.providerUrl }) : credits.provider);
     }
     if (!rows.length) return null;
     const box = doc.createElement("div");
