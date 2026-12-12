@@ -4,7 +4,7 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 
 ## Features
 
-- **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays), the current lyric line in the middle, and an expand button.
+- **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays, with a soft glow in the artwork's colors behind it), the current lyric line in the middle, and an expand button. Long lines shrink to fit or scroll with the highlight instead of being cut off.
 - **Expanded view:** large artwork, a **Next** chip showing the upcoming track, a glass **Lyrics** panel that follows the current line, and a bottom bar with title, artist, Previous, Play/Pause, Next, and playback progress.
 - Synchronized lyrics with a vertical highlight that follows the current line; unsynchronized lyrics are shown without it.
 - Title and artist when Spotify does not provide lyrics.
@@ -54,7 +54,7 @@ spicetify apply
 1. Play a track in Spotify.
 2. Select the **Popliyric** waveform button in the top bar.
 3. Select the chevron on the right of the pill to expand the player, and the chevron in the **Lyrics** panel to collapse it.
-4. Drag the player to move the window. The window size is fixed; if you resize it by hand, it snaps back.
+4. Drag the player to move the window. Drag the side of the compact player to make it wider (390 to 700 px); Popliyric remembers the width. Its height, and the size of the expanded view, are fixed and snap back if resized.
 5. Use the playback controls in the expanded view.
 6. Select the Popliyric button again or close the PiP window to dismiss the player.
 
