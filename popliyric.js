@@ -796,17 +796,182 @@
     return task;
   }
 
-  // Fallback chain: Spicy Lyrics (word-synced) -> Spotify (line-synced or
-  // unsynchronized) -> track information. Spicy failures stay invisible.
+  // ---------------------------------------------------------------------------
+  // LRCLIB (lrclib.net): free community lyrics, many with word timing. Looked
+  // up by title, artist, album and duration (LRCLIB matches within 2 s); the
+  // client identifies itself with the Lrclib-Client header as LRCLIB asks.
+  // Results share the IndexedDB cache under an "lrclib:" key.
+  // ---------------------------------------------------------------------------
+  const LRCLIB_API = "https://lrclib.net/api";
+  const LRCLIB_CLIENT = "Popliyric/2.1.0 (https://github.com/RizkiAmar/Popliyric)";
+  const LRCLIB_CREDITS = { writers: [], source: "lrclib", provider: "LRCLIB", providerUrl: "https://lrclib.net", maker: null, uploader: null };
+  const LRCLIB_LINE_TTL_MS = 24 * 60 * 60 * 1000;
+  const lrclibMemory = new Map();
+  const lrclibInFlight = new Map();
+  let lrclibBlockedUntil = 0;
+
+  function rememberLrclib(trackId, entry) {
+    lrclibMemory.delete(trackId);
+    lrclibMemory.set(trackId, entry);
+    while (lrclibMemory.size > SPICY_MEMORY_LIMIT) lrclibMemory.delete(lrclibMemory.keys().next().value);
+  }
+
+  // Lowercase, no accents, no "(feat. …)"/"[…]" or " - Remastered" suffixes.
+  function normalizeTitle(value) {
+    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
+      .replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+-\s+.*$/, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  function primaryArtist(artists) {
+    return String(artists || "").split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0].trim();
+  }
+
+  async function lrclibGet(path, params) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${LRCLIB_API}${path}?${new URLSearchParams(params)}`, {
+        headers: { "Lrclib-Client": LRCLIB_CLIENT },
+        signal: controller.signal
+      });
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
+        lrclibBlockedUntil = Date.now() + wait + Math.random() * 2000;
+        console.warn("[Popliyric] LRCLIB rate limit reached; trying it again later.");
+        return { status: 429 };
+      }
+      if (response.status === 404) return { status: 404 };
+      if (!response.ok) {
+        console.warn("[Popliyric] LRCLIB responded with HTTP", response.status);
+        return { status: response.status };
+      }
+      if (!/json/i.test(response.headers.get("Content-Type") || "")) return { status: 0 };
+      return { status: 200, body: await response.json() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Best record: same title and artist, duration within 2 s, preferring word
+  // timing, then line timing, then plain text.
+  function pickLrclibRecord(records, track, durationSeconds) {
+    const title = normalizeTitle(track.title);
+    const artist = normalizeTitle(primaryArtist(track.artist));
+    return records
+      .filter((record) => {
+        if (!record || typeof record !== "object" || record.instrumental) return false;
+        if (durationSeconds && Number.isFinite(record.duration) && Math.abs(record.duration - durationSeconds) > 2) return false;
+        const recordTitle = normalizeTitle(record.trackName);
+        if (!recordTitle || !title || !(recordTitle === title || recordTitle.includes(title) || title.includes(recordTitle))) return false;
+        const recordArtist = normalizeTitle(record.artistName);
+        return !artist || !recordArtist || recordArtist.includes(artist) || artist.includes(recordArtist);
+      })
+      .map((record) => ({
+        record,
+        score: (record.hasWordSync ? 4 : 0) + (record.syncedLyrics ? 2 : 0) + (record.plainLyrics ? 1 : 0) -
+          (durationSeconds && Number.isFinite(record.duration) ? Math.abs(record.duration - durationSeconds) / 10 : 0)
+      }))
+      .sort((left, right) => right.score - left.score)[0]?.record || null;
+  }
+
+  function lrclibRecordToResult(record) {
+    if (!record || typeof record !== "object" || record.instrumental) return null;
+    if (record.hasWordSync && typeof record.lyricsfile === "string") {
+      const parsed = lyricsfileToLines(record.lyricsfile);
+      if (parsed?.wordSynced) return { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCLIB_CREDITS };
+    }
+    if (typeof record.syncedLyrics === "string") {
+      const lines = parseLrc(record.syncedLyrics);
+      if (lines.length > 1) return { lines, synced: true, wordSynced: false, credits: LRCLIB_CREDITS };
+    }
+    if (typeof record.plainLyrics === "string") {
+      const lines = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean)
+        .map((text) => ({ start: null, end: null, text }));
+      if (lines.length) return { lines, synced: false, wordSynced: false, credits: LRCLIB_CREDITS };
+    }
+    return null;
+  }
+
+  async function requestLrclibLyrics(trackId, track) {
+    const key = `lrclib:${trackId}`;
+    const stored = await readStoredSpicy(key);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
+      rememberLrclib(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(key);
+    if (Date.now() < lrclibBlockedUntil) return null;
+
+    const durationMs = Number(Player.getDuration?.());
+    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+    const artist = primaryArtist(track.artist);
+    try {
+      const params = { track_name: track.title, artist_name: artist };
+      if (track.album) params.album_name = track.album;
+      if (durationSeconds) params.duration = String(durationSeconds);
+      const direct = await lrclibGet("/get", params);
+      if (direct.status === 429) return null;
+      let record = direct.status === 200 ? direct.body : null;
+      // /get returns a single record that may lack word timing; search for a better one.
+      if (!record?.hasWordSync) {
+        const search = await lrclibGet("/search", { track_name: track.title, artist_name: artist });
+        if (search.status === 429 && !record) return null;
+        if (search.status === 200 && Array.isArray(search.body)) {
+          record = pickLrclibRecord(record ? [record, ...search.body] : search.body, track, durationSeconds) || record;
+        }
+      }
+      const data = lrclibRecordToResult(record);
+      if (!data) {
+        console.info("[Popliyric] LRCLIB has no lyrics for this track.");
+        rememberLrclib(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+        return null;
+      }
+      // Word-synced results last 30 days; others are rechecked daily in case word timing is added.
+      const entry = { trackId: key, savedAt: Date.now(), ttl: data.wordSynced ? SPICY_CACHE_TTL_MS : LRCLIB_LINE_TTL_MS, data };
+      rememberLrclib(trackId, entry);
+      writeStoredSpicy(entry);
+      return data;
+    } catch (error) {
+      console.warn("[Popliyric] LRCLIB request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    }
+  }
+
+  function fetchLrclibLyrics(trackId, track) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title || !track?.artist) return Promise.resolve(null);
+    const cached = lrclibMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (lrclibInFlight.has(trackId)) return lrclibInFlight.get(trackId);
+    const task = requestLrclibLyrics(trackId, track).catch(() => null).finally(() => lrclibInFlight.delete(trackId));
+    lrclibInFlight.set(trackId, task);
+    return task;
+  }
+
+  // Fallback chain, all requested at once so a slow source does not delay the
+  // others: Spicy Lyrics (word) -> LRCLIB (word) -> Spotify (line) -> LRCLIB
+  // (line) -> Spotify (unsynchronized) -> LRCLIB (plain) -> track information.
+  // Failures stay invisible and are only logged.
   async function fetchBestLyrics(uri) {
     const trackId = /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri || "")?.[1];
-    if (trackId) {
-      const spicy = await fetchSpicyLyrics(trackId);
-      if (spicy?.lines?.length) {
-        return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
-      }
+    const track = state.track && state.track.uri === uri ? { ...state.track } : null;
+    const spotifyTask = fetchLyrics(uri).catch(() => ({ lines: [], synced: false }));
+    const spicyTask = trackId ? fetchSpicyLyrics(trackId) : Promise.resolve(null);
+    const lrclibTask = trackId && track ? fetchLrclibLyrics(trackId, track) : Promise.resolve(null);
+    const fromLrclib = (result) => ({ lines: result.lines, synced: result.synced, wordSynced: result.wordSynced, credits: result.credits, source: "lrclib" });
+
+    const spicy = await spicyTask;
+    if (spicy?.lines?.length) {
+      return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
     }
-    const spotify = await fetchLyrics(uri);
+    const lrclib = await lrclibTask;
+    if (lrclib?.wordSynced) return fromLrclib(lrclib);
+    const spotify = await spotifyTask;
+    if (spotify.lines.length && spotify.synced) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+    if (lrclib?.synced) return fromLrclib(lrclib);
+    if (spotify.lines.length) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+    if (lrclib?.lines?.length) return fromLrclib(lrclib);
     return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
   }
 
