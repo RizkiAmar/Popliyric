@@ -5,6 +5,7 @@
   const PILL_SIZE = { width: 390, height: 82 };
   const EXPANDED_SIZE = { width: 460, height: 352 };
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
+  const DEFAULT_PASTEL = "#c9d6de";
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
   const REFRESH_MS = 500;
@@ -372,6 +373,14 @@
     return `hsl(${Math.round(hue)} ${Math.round(darkSaturation * 100)}% ${Math.round(darkLightness * 100)}%)`;
   }
 
+  // A soft, light tint of an artwork color for the area behind the vinyl, so the
+  // black record stands out. Never sits under text.
+  function toPastel({ hue, saturation }) {
+    const isGray = saturation < 0.12;
+    const pastelSaturation = isGray ? 0.08 : Math.max(0.3, Math.min(0.6, saturation * 0.75));
+    return `hsl(${Math.round(hue)} ${Math.round(pastelSaturation * 100)}% 78%)`;
+  }
+
   // Picks up to three dominant artwork colors whose hues are visibly distinct.
   function extractArtworkPalette(image) {
     const canvas = document.createElement("canvas");
@@ -422,17 +431,18 @@
       const [only] = palette;
       palette.push({ ...only, hue: (only.hue + 18) % 360, lightness: only.lightness * 0.6 });
     }
-    return palette.map(toReadableDark);
+    return { colors: palette.map(toReadableDark), pastel: toPastel(palette[0]) };
   }
 
   function applyPalette(island, palette) {
     if (!island) return;
-    const colors = Array.isArray(palette) && palette.length ? palette : DEFAULT_PALETTE;
+    const colors = Array.isArray(palette?.colors) && palette.colors.length ? palette.colors : DEFAULT_PALETTE;
     const [first, second = first, third = second] = colors;
     island.style.setProperty("--accent", first);
     island.style.setProperty("--c1", first);
     island.style.setProperty("--c2", second);
     island.style.setProperty("--c3", third);
+    island.style.setProperty("--pastel", palette?.pastel || DEFAULT_PASTEL);
   }
 
   function applyArtworkColor(url) {
@@ -878,6 +888,7 @@
           @property --c1 { syntax: "<color>"; inherits: true; initial-value: #46535c; }
           @property --c2 { syntax: "<color>"; inherits: true; initial-value: #2f3d47; }
           @property --c3 { syntax: "<color>"; inherits: true; initial-value: #1f2a32; }
+          @property --pastel { syntax: "<color>"; inherits: true; initial-value: ${DEFAULT_PASTEL}; }
           :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; }
           * { box-sizing: border-box; }
           html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0b0d10; color: #fff; }
@@ -888,7 +899,9 @@
              opaque rectangle and a rounded shape inside it leaves dark corners.
              The max size keeps the layout from stretching while the window is
              being resized; the window then snaps back to its fixed size. */
-          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_SIZE.width}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: linear-gradient(90deg, var(--c1), var(--c2) 48%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s; }
+          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_SIZE.width}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: linear-gradient(90deg, var(--pastel) 0px, var(--pastel) 112px, var(--c1) 132px, var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s, --pastel .55s; }
+          /* The pastel zone behind the vinyl ends in pixels (not percent) so it stays
+             clear of the lyric text at every window width. */
 
           /* Shared artwork frame with a neutral placeholder underneath the image. */
           .art-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: linear-gradient(135deg, #2c3a44, #1a232b); }
@@ -909,7 +922,7 @@
           /* Compact player: 390 x 82; artwork is as tall as the window. */
           .pill-cover { position: absolute; z-index: 2; left: 0; top: 0; width: 82px; height: 82px; box-shadow: 5px 0 12px #0006; }
           .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; }
-          .collapsed-copy { position: absolute; left: 130px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
+          .collapsed-copy { position: absolute; left: 136px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
           .lyric-preview { width: 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 16px; font-weight: 600; line-height: 1.3; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
