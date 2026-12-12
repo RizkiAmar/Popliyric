@@ -475,6 +475,8 @@
   // width is remembered per viewer in localStorage.
   const PILL_MAX_WIDTH = 700;
   const PILL_WIDTH_KEY = "popliyric:pill-width";
+  // Estimated word timing for line-synced lyrics; on unless the viewer turns it off.
+  const ESTIMATE_KEY = "popliyric:estimate-words";
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
@@ -503,6 +505,12 @@
     lyricsSynced: false,
     lyricsWordSynced: false,
     lyricsCredits: null,
+    // Lines as the source sent them, kept so estimated word timing can be
+    // switched on or off without fetching again.
+    lyricsBase: null,
+    lyricsBaseWordSynced: false,
+    lyricsEstimated: false,
+    estimateEnabled: loadEstimateEnabled(),
     lyricsRequestInFlight: false,
     requestVersion: 0,
     lastLyricsAttemptAt: 0,
@@ -519,6 +527,35 @@
     artworkColors: new Map(),
     pillWidth: loadPillWidth()
   };
+
+  function loadEstimateEnabled() {
+    try { return localStorage.getItem(ESTIMATE_KEY) !== "off"; } catch (_) { return true; }
+  }
+
+  // Stores the lines from a source and, when they only have line timing and the
+  // viewer allows it, replaces them with estimated word timing.
+  function useLyrics(lines, synced, wordSynced) {
+    state.lyricsBase = lines;
+    state.lyricsBaseWordSynced = Boolean(wordSynced);
+    const estimate = state.estimateEnabled && synced && !wordSynced && lines.length > 1;
+    const durationMs = Number(Player.getDuration?.()) || state.durationMs;
+    state.lyrics = estimate ? estimateWordTimings(lines, durationMs) : lines;
+    state.lyricsWordSynced = Boolean((wordSynced || estimate) && lines.length);
+    state.lyricsEstimated = estimate;
+  }
+
+  function setEstimateEnabled(enabled) {
+    state.estimateEnabled = enabled;
+    try { localStorage.setItem(ESTIMATE_KEY, enabled ? "on" : "off"); } catch (_) {}
+    if (state.lyrics.length && state.lyricsBase && state.lyricsSynced) {
+      cancelWipeAnimation();
+      useLyrics(state.lyricsBase, true, state.lyricsBaseWordSynced);
+      state.activeIndex = -1;
+      karaoke.dirty = true;
+      karaoke.lastPosition = null;
+    }
+    renderAll();
+  }
 
   function clampPillWidth(width) {
     return Math.round(Math.max(PILL_SIZE.width, Math.min(PILL_MAX_WIDTH, width)));
@@ -1686,13 +1723,21 @@
     const wordMode = isWordMode();
     list.classList.toggle("unsynced", !state.lyricsSynced);
     list.classList.toggle("word-mode", wordMode);
-    const listKey = `${state.trackUri}|${wordMode ? "word" : "line"}`;
+    const listKey = `${state.trackUri}|${wordMode ? (state.lyricsEstimated ? "estimated" : "word") : "line"}`;
+    // The "≈" toggle only matters for lyrics that came with line timing only.
+    const estimateToggle = doc.getElementById("estimate-toggle");
+    if (estimateToggle) {
+      estimateToggle.hidden = !(state.lyricsSynced && state.lyricsBase && !state.lyricsBaseWordSynced);
+      estimateToggle.setAttribute("aria-pressed", String(state.estimateEnabled));
+      estimateToggle.title = state.estimateEnabled ? "Estimated word timing: on" : "Estimated word timing: off";
+    }
     if (list.dataset.uri !== listKey) {
       list.dataset.uri = listKey;
       list.parentElement.scrollTop = 0;
       list.replaceChildren(...state.lyrics.map((line, index) => buildLyricLine(doc, line, index, wordMode)));
-      // Credits follow the source (Spicy Lyrics or LRCLIB), also for line-synced results.
-      const credits = buildCredits(doc, state.lyricsCredits);
+      // Credits follow the source (Spicy Lyrics, LRCLIB, lrc.red), also for line-synced
+      // results, and note when the word timing is estimated.
+      const credits = buildCredits(doc, state.lyricsCredits, state.lyricsEstimated);
       if (credits) list.append(credits);
       state.activeIndex = -1;
       karaoke.dirty = true;
@@ -1759,8 +1804,9 @@
   // Attribution (required by the Spicy Lyrics terms; LRCLIB is credited too):
   // always the last item of the
   // lyrics list. Names only (no avatars); empty rows are not rendered.
-  function buildCredits(doc, credits) {
-    if (!credits) return null;
+  function buildCredits(doc, credits, estimated = false) {
+    if (!credits && !estimated) return null;
+    credits = credits || {};
     const rows = [];
     const addRow = (label, value) => {
       const row = doc.createElement("div");
@@ -1774,6 +1820,7 @@
     if (credits.provider) {
       addRow(credits.providerLabel || "Provider: ", credits.providerUrl ? creditName(doc, { username: credits.provider, url: credits.providerUrl }) : credits.provider);
     }
+    if (estimated) addRow("Word timing: ", "estimated from line timing");
     if (!rows.length) return null;
     const box = doc.createElement("div");
     box.className = "lyric-credits";
@@ -1971,12 +2018,11 @@
     fetchBestLyrics(uri).then((result) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
       state.lyricsRequestInFlight = false;
-      state.lyrics = result.lines;
       state.lyricsSynced = result.synced;
-      state.lyricsWordSynced = Boolean(result.wordSynced && result.lines.length);
+      useLyrics(result.lines, result.synced, result.wordSynced);
       state.lyricsCredits = result.credits || null;
       state.lyricsStatus = result.lines.length ? "available" : "missing";
-      console.info("[Popliyric] Lyrics response received:", { source: result.source, lineCount: result.lines.length, synchronized: result.synced, wordSynced: state.lyricsWordSynced });
+      console.info("[Popliyric] Lyrics response received:", { source: result.source, lineCount: result.lines.length, synchronized: result.synced, wordSynced: Boolean(result.wordSynced), estimatedWordTiming: state.lyricsEstimated });
       renderAll();
     }).catch((error) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
@@ -2262,8 +2308,10 @@
           .next-chip svg { flex: none; width: 14px; height: 14px; fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
           .lyrics-card { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 10px 14px; border-radius: 22px; }
-          .lyrics-head { position: absolute; z-index: 2; top: 6px; right: 6px; }
+          .lyrics-head { position: absolute; z-index: 2; top: 6px; right: 6px; display: flex; gap: 2px; }
           .lyrics-head .island-button { width: 30px; height: 30px; }
+          .estimate-toggle { font-size: 16px; font-weight: 700; line-height: 1; color: #ffffff80; }
+          .estimate-toggle[aria-pressed="true"] { color: #6fdcff; }
           .lyrics-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; cursor: auto; user-select: text; scrollbar-width: none; -webkit-mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); }
           .lyrics-scroll::-webkit-scrollbar { display: none; }
           #lyrics-list { display: flex; flex-direction: column; gap: 7px; padding: 64px 22px 64px 0; }
@@ -2334,7 +2382,7 @@
                 <div id="next-chip" class="next-chip glass" hidden><span class="next-tag">NEXT</span><span id="next-name" class="next-name"></span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.25L10.75 8 6 12.75" /></svg></div>
               </div>
               <section class="lyrics-card glass" aria-label="Lyrics">
-                <div class="lyrics-head">${COLLAPSE_BUTTON("")}</div>
+                <div class="lyrics-head"><button type="button" id="estimate-toggle" class="island-button estimate-toggle" data-action="estimate" aria-pressed="true" aria-label="Estimated word timing" title="Estimated word timing: on" hidden>≈</button>${COLLAPSE_BUTTON("")}</div>
                 <div id="lyrics-loading" class="state-message">Loading lyrics…</div>
                 <div id="lyrics-panel" class="lyrics-scroll"><div id="lyrics-list"></div></div>
                 <div id="track-fallback" class="track-fallback" hidden><div class="fallback-label">NO LYRICS FOR THIS TRACK</div><div id="fallback-album"></div></div>
@@ -2417,6 +2465,7 @@
         if (action === "previous") Player.back();
         else if (action === "next") Player.next();
         else if (action === "toggle") Player.togglePlay();
+        else if (action === "estimate") setEstimateEnabled(!state.estimateEnabled);
       });
     });
     island.classList.toggle("expanded", state.expanded);
