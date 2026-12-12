@@ -6,12 +6,14 @@ Word-by-word lyrics. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Wind
 
 ### Added
 
+- Word-timed lyrics from LRCLIB (Lyricsfile format) when Spicy Lyrics has none, plus LRCLIB line-synced and plain lyrics as later fallbacks. LRCLIB is matched by title, artist, album, and duration (within 2 seconds), identifies Popliyric with the `Lrclib-Client` header, and honors `Retry-After` when rate-limited. All sources are requested at once; the order is Spicy Lyrics (word), LRCLIB (word), Spotify (line), LRCLIB (line), Spotify (unsynchronized), LRCLIB (plain), track information.
 - Word-timed lyrics from the Spicy Lyrics API v1, tried before Spotify's lyrics. If Spicy Lyrics has nothing, times out, is rate-limited, or returns an unknown response, Popliyric falls back to Spotify's line-synced or unsynchronized lyrics without showing an error.
 - Karaoke highlighting: the word being sung fills from left to right with a soft edge, following each syllable's timing, in the pill and the expanded view. Sung words stay white and upcoming words stay grey. Only the active word is updated each frame, and the animation stops while paused or when the player is closed.
 - Background vocals as a smaller line under the main line in the expanded view; lines sung by a second voice are right-aligned and slightly dimmed.
 - Attribution at the end of the lyrics list: song writers, community maker and uploader (names only, linked when available), and provider.
 - Per-track cache for Spicy Lyrics (memory and IndexedDB, up to 30 days and 100 tracks; missing lyrics are rechecked after 10 minutes), with one shared request per track.
-- Unit tests for the Spicy Lyrics parser with invented fixtures (`node --test tests/`).
+- Unit tests for the Spicy Lyrics, Lyricsfile, and LRC parsers with invented fixtures (`node --test tests/`).
+- "Provider: LRCLIB" credit, linked to lrclib.net, at the end of the lyrics list for LRCLIB results.
 
 ### Changed
 

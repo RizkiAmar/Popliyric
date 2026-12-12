@@ -64,14 +64,19 @@ spicetify apply
 Popliyric tries these sources in order and moves on silently when one has nothing for the track:
 
 1. **[Spicy Lyrics](https://spicylyrics.org/) API v1**: word-timed lyrics.
-2. **Spotify's lyrics** (Color Lyrics): line-timed or unsynchronized lyrics.
-3. **Track information**: title and artist when neither source has lyrics.
+2. **[LRCLIB](https://lrclib.net/)**: community lyrics with word timing (Lyricsfile), when available.
+3. **Spotify's lyrics** (Color Lyrics): line-timed lyrics.
+4. **LRCLIB**: line-timed lyrics (LRC).
+5. **Spotify's lyrics**: unsynchronized lyrics, then LRCLIB plain lyrics.
+6. **Track information**: title and artist when no source has lyrics.
 
-Spicy Lyrics responses are cached on your computer per track (in memory and IndexedDB) for up to 30 days. A track without word-timed lyrics is checked again after 10 minutes. Popliyric does not offer any way to export, download, or copy lyrics.
+All sources are asked at the same time, so a slow source does not hold up the others. LRCLIB is looked up by title, artist, album, and duration, so on rare occasions it can match a different version of a song; its entries are community-made and timing quality varies.
+
+Responses are cached on your computer per track (in memory and IndexedDB): word-timed lyrics for up to 30 days, LRCLIB line or plain lyrics for a day, and "no lyrics" for 10 minutes. Popliyric does not offer any way to export, download, or copy lyrics.
 
 ### Attribution
 
-When word-timed lyrics are shown, the last item in the expanded lyrics list credits the song writers, the community members who made and uploaded the lyrics (for community lyrics), and the provider reported by Spicy Lyrics. Popliyric is not affiliated with Spicy Lyrics.
+The last item in the expanded lyrics list credits the source. For Spicy Lyrics it lists the song writers, the community members who made and uploaded the lyrics (for community lyrics), and the provider reported by Spicy Lyrics. For LRCLIB it shows "Provider: LRCLIB" with a link to lrclib.net. Popliyric is not affiliated with Spicy Lyrics or LRCLIB.
 
 ### Spicy Lyrics key (for maintainers and forks)
 
