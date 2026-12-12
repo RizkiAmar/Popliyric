@@ -298,6 +298,7 @@
         element.classList.remove("static-highlight");
       }
     }
+    scrollPillText(progress);
     if (state.isPlaying && progress !== null && progress < 100 && !state.wipeFrame) {
       state.wipeFrame = requestAnimationFrame(tickWipe);
     }
@@ -306,6 +307,60 @@
   function tickWipe() {
     state.wipeFrame = 0;
     applyWipe();
+  }
+
+  // Compact lyric fitting: try 16 -> 13 px until the text fits the 54 px viewport
+  // (two lines at 16/15 px, three at 14/13 px). Text that still does not fit at
+  // 13 px scrolls with the wipe instead of being cut off with an ellipsis.
+  const PILL_FONT_SIZES = [16, 15, 14, 13];
+  const PILL_TEXT_MAX_HEIGHT = 54;
+  const PILL_TITLE_MAX_HEIGHT = 42;
+  const pillFit = { key: "", overflow: false, scrollRange: 0, viewportHeight: 0 };
+
+  // Returns true when the text still overflows at the smallest size.
+  function fitFontSize(element, maxHeight) {
+    for (const size of PILL_FONT_SIZES) {
+      element.style.fontSize = `${size}px`;
+      if (element.scrollHeight <= maxHeight + 1) return false;
+    }
+    return true;
+  }
+
+  function fitPillText() {
+    const win = state.pipWindow;
+    if (!win || win.closed) return;
+    const doc = win.document;
+    const island = doc.getElementById("island");
+    const copy = doc.querySelector(".collapsed-copy");
+    // Measuring needs the compact view on screen; it is refitted after collapsing.
+    if (!island || !copy || island.classList.contains("expanded") || !copy.clientWidth) return;
+    const preview = doc.getElementById("small-primary");
+    const title = doc.getElementById("small-title");
+    const trackInfo = island.dataset.mode === "track-info";
+    const key = [copy.clientWidth, trackInfo, trackInfo ? title.textContent : preview.textContent].join("|");
+    if (key === pillFit.key) return;
+    pillFit.key = key;
+    if (trackInfo) {
+      fitFontSize(title, PILL_TITLE_MAX_HEIGHT);
+      return;
+    }
+    preview.style.transform = "";
+    pillFit.overflow = fitFontSize(preview, PILL_TEXT_MAX_HEIGHT);
+    pillFit.viewportHeight = preview.parentElement.clientHeight;
+    pillFit.scrollRange = Math.max(0, preview.scrollHeight - pillFit.viewportHeight);
+    if (pillFit.overflow) scrollPillText(currentWipeProgress());
+  }
+
+  // Keeps the part being sung in view: the wipe edge stays about 60% down the
+  // viewport, from the first line to the last.
+  function scrollPillText(progress) {
+    if (!pillFit.overflow) return;
+    const preview = state.pipWindow?.document.getElementById("small-primary");
+    if (!preview) return;
+    const total = pillFit.scrollRange + pillFit.viewportHeight;
+    const edge = progress === null ? 0 : (progress / 100) * total;
+    const offset = Math.max(0, Math.min(pillFit.scrollRange, edge - pillFit.viewportHeight * 0.6));
+    preview.style.transform = `translateY(${(-offset).toFixed(1)}px)`;
   }
 
   function formatTime(milliseconds) {
@@ -695,7 +750,7 @@
   // Each renderer is isolated: a UI error must not reach the lyric request's
   // catch handler, which would otherwise discard lyrics that did arrive.
   function renderAll() {
-    for (const render of [renderLyricMode, renderProgress, renderNextTrack]) {
+    for (const render of [renderLyricMode, fitPillText, renderProgress, renderNextTrack]) {
       try { render(); } catch (error) {
         console.error(`[Popliyric] ${render.name} failed:`, error);
       }
@@ -909,6 +964,7 @@
       console.warn("[Popliyric] This PiP window does not expose resizeTo().");
     }
     if (expanded) win.requestAnimationFrame(() => scrollActiveLine(false));
+    else win.requestAnimationFrame(() => fitPillText());
   }
 
   function buildPipDocument(doc) {
@@ -958,13 +1014,16 @@
           .pill-cover { position: absolute; z-index: 2; left: 0; top: 0; width: 82px; height: 82px; box-shadow: 5px 0 12px #0006; }
           .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; }
           .collapsed-copy { position: absolute; left: 136px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
-          .lyric-preview { width: 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 16px; font-weight: 600; line-height: 1.3; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
+          /* Auto-fit: the lyric shrinks from 16px to 13px (2 lines, then 3) to fit the
+             54px viewport; text that still does not fit scrolls with the wipe. */
+          .lyric-viewport { width: 100%; max-height: 54px; overflow: hidden; }
+          .lyric-preview { width: 100%; font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
           #island[data-mode="track-info"] .fallback-copy { display: block; }
-          #island[data-mode="track-info"] .lyric-preview { display: none; }
-          .fallback-title, .fallback-secondary { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-          .fallback-title { font-size: 16px; font-weight: 600; line-height: 1.3; }
+          #island[data-mode="track-info"] .lyric-viewport { display: none; }
+          .fallback-secondary { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+          .fallback-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: break-word; font-size: 16px; font-weight: 600; line-height: 1.3; }
           .fallback-secondary { margin-top: 2px; color: #d3e0e6; font-size: 13px; line-height: 1.3; }
           .collapsed-view .island-button { position: absolute; right: 12px; top: 24px; }
 
@@ -1049,7 +1108,7 @@
             <span class="vinyl vinyl-pill" aria-hidden="true"><span class="vinyl-label"><img id="small-label" data-artwork alt=""></span></span>
             <span class="art-frame pill-cover">${ART_PLACEHOLDER}<img id="small-cover" data-artwork alt="Album artwork"></span>
             <div class="collapsed-copy">
-              <div id="small-primary" class="lyric-preview">Loading lyrics…</div>
+              <div class="lyric-viewport"><div id="small-primary" class="lyric-preview">Loading lyrics…</div></div>
               <div class="fallback-copy"><span id="small-title" class="fallback-title">Loading track…</span><span id="small-secondary" class="fallback-secondary"></span></div>
             </div>
             <button type="button" class="island-button" data-action="toggle-view" data-expanded="false" aria-label="Expand lyrics" title="Expand lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 6L8 10.75 12.75 6" /></svg></button>
@@ -1090,6 +1149,8 @@
       docWindow.CSS?.supports?.("-webkit-backdrop-filter", "blur(1px)"));
     console.info("[Popliyric] backdrop-filter supported in PiP:", supportsBackdrop, "(the glass look does not depend on it)");
     lockWindowSize(docWindow);
+    // Refit the compact lyric live while the window is being widened.
+    docWindow.addEventListener("resize", () => fitPillText());
     // The window resize after expanding is asynchronous; centre the active line
     // once the lyrics panel actually has a height.
     if (typeof docWindow.ResizeObserver === "function") {
@@ -1180,6 +1241,8 @@
       // The new document has no artwork yet; forget the URL shown in the previous
       // window so the next update loads the artwork and palette again.
       state.artworkUrl = "";
+      pillFit.key = "";
+      pillFit.overflow = false;
       buildPipDocument(pipWindow.document);
       updateFromPlayer();
       if (!state.refreshTimer) state.refreshTimer = window.setInterval(updateFromPlayer, REFRESH_MS);
