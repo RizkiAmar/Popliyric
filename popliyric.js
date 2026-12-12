@@ -132,9 +132,246 @@
     };
   }
 
-  // Node (unit tests): expose the pure parser and stop before touching the DOM.
+  // ---------------------------------------------------------------------------
+  // Lyricsfile 1.0 (YAML) used by LRCLIB: `lines[]` with `text`, `start_ms`,
+  // `end_ms` and optional `words[]`. A small YAML reader for this subset only
+  // (block mappings and sequences, quoted and plain scalars, block scalars).
+  // ---------------------------------------------------------------------------
+  function parseYamlScalar(raw) {
+    let value = String(raw).trim();
+    if (!value) return null;
+    if (value.startsWith('"')) {
+      const escapes = { n: "\n", t: "\t", r: "\r", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " " };
+      let out = "";
+      for (let i = 1; i < value.length; i += 1) {
+        const char = value[i];
+        if (char === '"') break;
+        if (char !== "\\") { out += char; continue; }
+        const next = value[++i];
+        if (next === "u" || next === "x") {
+          const size = next === "u" ? 4 : 2;
+          const code = parseInt(value.substr(i + 1, size), 16);
+          if (Number.isFinite(code)) out += String.fromCharCode(code);
+          i += size;
+        } else {
+          out += escapes[next] ?? next ?? "";
+        }
+      }
+      return out;
+    }
+    if (value.startsWith("'")) {
+      let out = "";
+      for (let i = 1; i < value.length; i += 1) {
+        if (value[i] === "'") {
+          if (value[i + 1] === "'") { out += "'"; i += 1; } else break;
+        } else out += value[i];
+      }
+      return out;
+    }
+    const comment = value.search(/\s#/);
+    if (comment >= 0) value = value.slice(0, comment).trimEnd();
+    if (value === "~" || value === "null") return null;
+    if (value === "true") return true;
+    if (value === "false") return false;
+    if (value === "[]") return [];
+    if (value === "{}") return {};
+    if (/^[-+]?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) return Number(value);
+    return value;
+  }
+
+  function parseYamlSubset(source) {
+    const lines = String(source).replace(/^﻿/, "").replace(/\r\n?/g, "\n").split("\n");
+    let index = 0;
+    const indentOf = (line) => line.length - line.trimStart().length;
+    const skippable = (line) => {
+      const trimmed = line.trim();
+      return !trimmed || trimmed.startsWith("#") || trimmed === "---" || trimmed === "...";
+    };
+    const skip = () => { while (index < lines.length && skippable(lines[index])) index += 1; };
+    const isDash = (content) => content === "-" || content.startsWith("- ");
+
+    const splitKey = (content) => {
+      let key;
+      let rest;
+      if (content.startsWith('"') || content.startsWith("'")) {
+        const quote = content[0];
+        const close = content.indexOf(quote, 1);
+        if (close < 0 || content[close + 1] !== ":") return null;
+        key = parseYamlScalar(content.slice(0, close + 1));
+        rest = content.slice(close + 2);
+      } else {
+        const match = /:(\s|$)/.exec(content);
+        if (!match) return null;
+        key = content.slice(0, match.index).trim();
+        rest = content.slice(match.index + 1);
+      }
+      return { key, rest: rest.trim() };
+    };
+
+    const blockScalar = (indicator, parentIndent) => {
+      const collected = [];
+      let contentIndent = -1;
+      while (index < lines.length) {
+        const line = lines[index];
+        if (line.trim() && indentOf(line) <= parentIndent) break;
+        if (line.trim() && contentIndent < 0) contentIndent = indentOf(line);
+        collected.push(line.trim() ? line.slice(Math.max(0, contentIndent)) : "");
+        index += 1;
+      }
+      while (collected.length && !collected[collected.length - 1]) collected.pop();
+      const text = indicator.startsWith(">") ? collected.join(" ").replace(/ {2,}/g, " ") : collected.join("\n");
+      return indicator.includes("-") ? text : `${text}\n`;
+    };
+
+    const value = (rest, ownerIndent) => {
+      if (/^[|>][-+]?$/.test(rest)) { return blockScalar(rest, ownerIndent); }
+      if (rest) return parseYamlScalar(rest);
+      skip();
+      if (index >= lines.length) return null;
+      const next = lines[index];
+      const nextIndent = indentOf(next);
+      if (nextIndent === ownerIndent && isDash(next.trim())) return sequence(nextIndent);
+      if (nextIndent > ownerIndent) return node();
+      return null;
+    };
+
+    const mapping = (indent) => {
+      const result = {};
+      for (;;) {
+        skip();
+        if (index >= lines.length) break;
+        const line = lines[index];
+        const lineIndent = indentOf(line);
+        if (lineIndent < indent) break;
+        if (lineIndent > indent) { index += 1; continue; }
+        const content = line.trim();
+        if (isDash(content)) break;
+        const pair = splitKey(content);
+        index += 1;
+        if (pair) result[pair.key] = value(pair.rest, indent);
+      }
+      return result;
+    };
+
+    const sequence = (indent) => {
+      const result = [];
+      for (;;) {
+        skip();
+        if (index >= lines.length) break;
+        const line = lines[index];
+        const content = line.trim();
+        if (indentOf(line) !== indent || !isDash(content)) break;
+        const after = content.slice(1);
+        if (!after.trim()) {
+          index += 1;
+          result.push(value("", indent));
+          continue;
+        }
+        const itemIndent = indent + 1 + (after.length - after.trimStart().length);
+        if (splitKey(after.trim())) {
+          // Re-read the dash line as the first key of a mapping at the item's indent.
+          lines[index] = " ".repeat(itemIndent) + after.trimStart();
+          result.push(mapping(itemIndent));
+        } else {
+          index += 1;
+          result.push(parseYamlScalar(after));
+        }
+      }
+      return result;
+    };
+
+    const node = () => {
+      skip();
+      if (index >= lines.length) return null;
+      const line = lines[index];
+      return isDash(line.trim()) ? sequence(indentOf(line)) : mapping(indentOf(line));
+    };
+
+    return node();
+  }
+
+  function msValue(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+  }
+
+  // Converts a Lyricsfile document to the internal line model. Lines with
+  // `words` become word-synced lines; lines with only times stay line-synced.
+  function lyricsfileToLines(source) {
+    let doc = null;
+    try { doc = typeof source === "string" ? parseYamlSubset(source) : source; } catch (_) { return null; }
+    if (!doc || typeof doc !== "object" || !Array.isArray(doc.lines)) return null;
+    if (!/^1(\.|$)/.test(String(doc.version ?? ""))) return null;
+    const lines = [];
+    for (const item of doc.lines) {
+      if (!item || typeof item !== "object") continue;
+      const lineText = typeof item.text === "string" ? item.text.trim() : "";
+      const words = [];
+      if (Array.isArray(item.words)) {
+        for (const word of item.words) {
+          if (!word || typeof word !== "object" || typeof word.text !== "string" || !word.text.trim()) continue;
+          const start = msValue(word.start_ms);
+          const end = msValue(word.end_ms);
+          if (start === null || end === null || end < start) continue;
+          if (words.length && start < words[words.length - 1].start) continue;
+          words.push({ text: word.text, start, end });
+        }
+      }
+      if (words.length) {
+        // Keep the source spacing when it already rebuilds the line (CJK lines have
+        // no spaces); otherwise put one space between words.
+        const joined = words.map((word) => word.text).join("");
+        const keepSpacing = lineText && joined.replace(/\s+/g, " ").trim() === lineText.replace(/\s+/g, " ");
+        words.forEach((word, wordIndex) => {
+          const isLast = wordIndex === words.length - 1;
+          word.text = keepSpacing ? (isLast ? word.text.trimEnd() : word.text) : word.text.trim() + (isLast ? "" : " ");
+          word.parts = [{ start: word.start, end: word.end, length: Math.max(1, word.text.trim().length) }];
+        });
+        lines.push({
+          start: words[0].start,
+          end: Math.max(...words.map((word) => word.end)),
+          text: words.map((word) => word.text).join("").trim(),
+          words,
+          opposite: false
+        });
+      } else if (lineText) {
+        lines.push({ start: msValue(item.start_ms), end: msValue(item.end_ms), text: lineText });
+      }
+    }
+    if (!lines.length) return null;
+    const timed = lines.filter((line) => line.start !== null);
+    timed.sort((left, right) => left.start - right.start);
+    const synced = timed.length > 1 && timed.length === lines.length;
+    return {
+      lines: synced ? timed : lines,
+      synced,
+      wordSynced: synced && timed.some((line) => line.words)
+    };
+  }
+
+  // LRC ("[mm:ss.xx] text") for line-synced fallbacks. Metadata tags are skipped,
+  // and a line with several timestamps is repeated at each of them.
+  function parseLrc(source) {
+    const lines = [];
+    for (const raw of String(source || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const stamps = [];
+      let rest = raw;
+      let match;
+      while ((match = /^\s*\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/.exec(rest))) {
+        const fraction = match[3] ? Number(match[3].padEnd(3, "0")) : 0;
+        stamps.push(Number(match[1]) * 60000 + Number(match[2]) * 1000 + fraction);
+        rest = rest.slice(match[0].length);
+      }
+      const text = rest.replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, "").trim();
+      if (!stamps.length || !text) continue;
+      for (const start of stamps) lines.push({ start, end: null, text });
+    }
+    lines.sort((left, right) => left.start - right.start);
+    return lines;
+  }
+
+  // Node (unit tests): expose the pure parsers and stop before touching the DOM.
   if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
-    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS };
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc };
     return;
   }
 
