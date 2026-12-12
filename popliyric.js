@@ -4,6 +4,10 @@
   const DEFAULT_SURFACE = "#17191f";
   const PILL_SIZE = { width: 390, height: 82 };
   const EXPANDED_SIZE = { width: 460, height: 352 };
+  // The compact player can be widened by hand (height stays fixed); the chosen
+  // width is remembered per viewer in localStorage.
+  const PILL_MAX_WIDTH = 700;
+  const PILL_WIDTH_KEY = "popliyric:pill-width";
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
@@ -43,8 +47,32 @@
     wipeFrame: 0,
     refreshTimer: 0,
     artworkUrl: "",
-    artworkColors: new Map()
+    artworkColors: new Map(),
+    pillWidth: loadPillWidth()
   };
+
+  function clampPillWidth(width) {
+    return Math.round(Math.max(PILL_SIZE.width, Math.min(PILL_MAX_WIDTH, width)));
+  }
+
+  function loadPillWidth() {
+    try {
+      const saved = Number(localStorage.getItem(PILL_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved > 0) return clampPillWidth(saved);
+    } catch (_) {}
+    return PILL_SIZE.width;
+  }
+
+  function savePillWidth(width) {
+    const next = clampPillWidth(width);
+    if (next === state.pillWidth) return;
+    state.pillWidth = next;
+    try { localStorage.setItem(PILL_WIDTH_KEY, String(next)); } catch (_) {}
+  }
+
+  function pillSize() {
+    return { width: state.pillWidth, height: PILL_SIZE.height };
+  }
 
   function normalizeImage(url) {
     if (!url) return "";
@@ -269,6 +297,7 @@
         element.classList.remove("static-highlight");
       }
     }
+    scrollPillText(progress);
     if (state.isPlaying && progress !== null && progress < 100 && !state.wipeFrame) {
       state.wipeFrame = requestAnimationFrame(tickWipe);
     }
@@ -277,6 +306,60 @@
   function tickWipe() {
     state.wipeFrame = 0;
     applyWipe();
+  }
+
+  // Compact lyric fitting: try 16 -> 13 px until the text fits the 54 px viewport
+  // (two lines at 16/15 px, three at 14/13 px). Text that still does not fit at
+  // 13 px scrolls with the wipe instead of being cut off with an ellipsis.
+  const PILL_FONT_SIZES = [16, 15, 14, 13];
+  const PILL_TEXT_MAX_HEIGHT = 54;
+  const PILL_TITLE_MAX_HEIGHT = 42;
+  const pillFit = { key: "", overflow: false, scrollRange: 0, viewportHeight: 0 };
+
+  // Returns true when the text still overflows at the smallest size.
+  function fitFontSize(element, maxHeight) {
+    for (const size of PILL_FONT_SIZES) {
+      element.style.fontSize = `${size}px`;
+      if (element.scrollHeight <= maxHeight + 1) return false;
+    }
+    return true;
+  }
+
+  function fitPillText() {
+    const win = state.pipWindow;
+    if (!win || win.closed) return;
+    const doc = win.document;
+    const island = doc.getElementById("island");
+    const copy = doc.querySelector(".collapsed-copy");
+    // Measuring needs the compact view on screen; it is refitted after collapsing.
+    if (!island || !copy || island.classList.contains("expanded") || !copy.clientWidth) return;
+    const preview = doc.getElementById("small-primary");
+    const title = doc.getElementById("small-title");
+    const trackInfo = island.dataset.mode === "track-info";
+    const key = [copy.clientWidth, trackInfo, trackInfo ? title.textContent : preview.textContent].join("|");
+    if (key === pillFit.key) return;
+    pillFit.key = key;
+    if (trackInfo) {
+      fitFontSize(title, PILL_TITLE_MAX_HEIGHT);
+      return;
+    }
+    preview.style.transform = "";
+    pillFit.overflow = fitFontSize(preview, PILL_TEXT_MAX_HEIGHT);
+    pillFit.viewportHeight = preview.parentElement.clientHeight;
+    pillFit.scrollRange = Math.max(0, preview.scrollHeight - pillFit.viewportHeight);
+    if (pillFit.overflow) scrollPillText(currentWipeProgress());
+  }
+
+  // Keeps the part being sung in view: the wipe edge stays about 60% down the
+  // viewport, from the first line to the last.
+  function scrollPillText(progress) {
+    if (!pillFit.overflow) return;
+    const preview = state.pipWindow?.document.getElementById("small-primary");
+    if (!preview) return;
+    const total = pillFit.scrollRange + pillFit.viewportHeight;
+    const edge = progress === null ? 0 : (progress / 100) * total;
+    const offset = Math.max(0, Math.min(pillFit.scrollRange, edge - pillFit.viewportHeight * 0.6));
+    preview.style.transform = `translateY(${(-offset).toFixed(1)}px)`;
   }
 
   function formatTime(milliseconds) {
@@ -422,12 +505,12 @@
       const [only] = palette;
       palette.push({ ...only, hue: (only.hue + 18) % 360, lightness: only.lightness * 0.6 });
     }
-    return palette.map(toReadableDark);
+    return { colors: palette.map(toReadableDark) };
   }
 
   function applyPalette(island, palette) {
     if (!island) return;
-    const colors = Array.isArray(palette) && palette.length ? palette : DEFAULT_PALETTE;
+    const colors = Array.isArray(palette?.colors) && palette.colors.length ? palette.colors : DEFAULT_PALETTE;
     const [first, second = first, third = second] = colors;
     island.style.setProperty("--accent", first);
     island.style.setProperty("--c1", first);
@@ -657,7 +740,7 @@
   // Each renderer is isolated: a UI error must not reach the lyric request's
   // catch handler, which would otherwise discard lyrics that did arrive.
   function renderAll() {
-    for (const render of [renderLyricMode, renderProgress, renderNextTrack]) {
+    for (const render of [renderLyricMode, fitPillText, renderProgress, renderNextTrack]) {
       try { render(); } catch (error) {
         console.error(`[Popliyric] ${render.name} failed:`, error);
       }
@@ -807,8 +890,10 @@
     win.resizeTo(size.width + frameWidth, size.height + frameHeight);
   }
 
-  // Document PiP cannot disable manual resizing, so the window snaps back to
-  // the size of the current view shortly after the user stops resizing it.
+  // Document PiP cannot disable manual resizing, so the window snaps back
+  // shortly after the user stops resizing it: the expanded view keeps its fixed
+  // size, while the compact view keeps its height and accepts any width from
+  // 390 to 700 px, which is remembered.
   function lockWindowSize(win) {
     let timer = 0;
     let streak = 0;
@@ -817,7 +902,12 @@
       win.clearTimeout(timer);
       timer = win.setTimeout(() => {
         if (state.pipWindow !== win || win.closed) return;
-        const target = state.expanded ? EXPANDED_SIZE : PILL_SIZE;
+        let target = EXPANDED_SIZE;
+        if (!state.expanded) {
+          const width = clampPillWidth(win.innerWidth);
+          if (Math.abs(width - win.innerWidth) <= 2) savePillWidth(width);
+          target = { width, height: PILL_SIZE.height };
+        }
         if (Math.abs(win.innerWidth - target.width) <= 2 && Math.abs(win.innerHeight - target.height) <= 2) {
           streak = 0;
           return;
@@ -842,7 +932,7 @@
       button.setAttribute("aria-expanded", String(expanded));
     }
     if (resize && typeof win.resizeTo === "function") {
-      const requested = expanded ? EXPANDED_SIZE : PILL_SIZE;
+      const requested = expanded ? EXPANDED_SIZE : pillSize();
       try {
         resizeToInner(win, requested);
         window.setTimeout(() => {
@@ -864,6 +954,7 @@
       console.warn("[Popliyric] This PiP window does not expose resizeTo().");
     }
     if (expanded) win.requestAnimationFrame(() => scrollActiveLine(false));
+    else win.requestAnimationFrame(() => fitPillText());
   }
 
   function buildPipDocument(doc) {
@@ -877,8 +968,7 @@
           @property --accent { syntax: "<color>"; inherits: true; initial-value: #7c8493; }
           @property --c1 { syntax: "<color>"; inherits: true; initial-value: #46535c; }
           @property --c2 { syntax: "<color>"; inherits: true; initial-value: #2f3d47; }
-          @property --c3 { syntax: "<color>"; inherits: true; initial-value: #1f2a32; }
-          :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; }
+          @property --c3 { syntax: "<color>"; inherits: true; initial-value: #1f2a32; }          :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; }
           * { box-sizing: border-box; }
           html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0b0d10; color: #fff; }
           body { padding: 0; font-family: Inter, "Segoe UI", sans-serif; }
@@ -888,7 +978,10 @@
              opaque rectangle and a rounded shape inside it leaves dark corners.
              The max size keeps the layout from stretching while the window is
              being resized; the window then snaps back to its fixed size. */
-          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_SIZE.width}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: linear-gradient(90deg, var(--c1), var(--c2) 48%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s; }
+          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_MAX_WIDTH}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: radial-gradient(circle at 84px 50%, color-mix(in srgb, color-mix(in srgb, var(--c1), white 35%) 55%, transparent) 0, color-mix(in srgb, var(--c1) 0%, transparent) 62px), linear-gradient(90deg, var(--c1), var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s; }
+          /* Behind the vinyl (centre 84px, 41px) the background's own colour is gently
+             lightened with no solid core, so the record stands out without a patch of a
+             different colour; it has faded out by the time the lyric text starts. */
 
           /* Shared artwork frame with a neutral placeholder underneath the image. */
           .art-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: linear-gradient(135deg, #2c3a44, #1a232b); }
@@ -908,15 +1001,18 @@
           .collapsed-view:active { cursor: grabbing; }
           /* Compact player: 390 x 82; artwork is as tall as the window. */
           .pill-cover { position: absolute; z-index: 2; left: 0; top: 0; width: 82px; height: 82px; box-shadow: 5px 0 12px #0006; }
-          .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; }
-          .collapsed-copy { position: absolute; left: 130px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
-          .lyric-preview { width: 100%; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; font-size: 16px; font-weight: 600; line-height: 1.3; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
+          .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2), 0 0 0 1px rgba(0, 0, 0, .4), 0 3px 12px rgba(0, 0, 0, .55), 0 0 10px rgba(255, 255, 255, .08); }
+          .collapsed-copy { position: absolute; left: 136px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
+          /* Auto-fit: the lyric shrinks from 16px to 13px (2 lines, then 3) to fit the
+             54px viewport; text that still does not fit scrolls with the wipe. */
+          .lyric-viewport { width: 100%; max-height: 54px; overflow: hidden; }
+          .lyric-preview { width: 100%; font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
           #island[data-mode="track-info"] .fallback-copy { display: block; }
-          #island[data-mode="track-info"] .lyric-preview { display: none; }
-          .fallback-title, .fallback-secondary { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
-          .fallback-title { font-size: 16px; font-weight: 600; line-height: 1.3; }
+          #island[data-mode="track-info"] .lyric-viewport { display: none; }
+          .fallback-secondary { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+          .fallback-title { display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: break-word; font-size: 16px; font-weight: 600; line-height: 1.3; }
           .fallback-secondary { margin-top: 2px; color: #d3e0e6; font-size: 13px; line-height: 1.3; }
           .collapsed-view .island-button { position: absolute; right: 12px; top: 24px; }
 
@@ -1001,7 +1097,7 @@
             <span class="vinyl vinyl-pill" aria-hidden="true"><span class="vinyl-label"><img id="small-label" data-artwork alt=""></span></span>
             <span class="art-frame pill-cover">${ART_PLACEHOLDER}<img id="small-cover" data-artwork alt="Album artwork"></span>
             <div class="collapsed-copy">
-              <div id="small-primary" class="lyric-preview">Loading lyrics…</div>
+              <div class="lyric-viewport"><div id="small-primary" class="lyric-preview">Loading lyrics…</div></div>
               <div class="fallback-copy"><span id="small-title" class="fallback-title">Loading track…</span><span id="small-secondary" class="fallback-secondary"></span></div>
             </div>
             <button type="button" class="island-button" data-action="toggle-view" data-expanded="false" aria-label="Expand lyrics" title="Expand lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 6L8 10.75 12.75 6" /></svg></button>
@@ -1042,6 +1138,8 @@
       docWindow.CSS?.supports?.("-webkit-backdrop-filter", "blur(1px)"));
     console.info("[Popliyric] backdrop-filter supported in PiP:", supportsBackdrop, "(the glass look does not depend on it)");
     lockWindowSize(docWindow);
+    // Refit the compact lyric live while the window is being widened.
+    docWindow.addEventListener("resize", () => fitPillText());
     // The window resize after expanding is asynchronous; centre the active line
     // once the lyrics panel actually has a height.
     if (typeof docWindow.ResizeObserver === "function") {
@@ -1126,12 +1224,14 @@
       return;
     }
     state.pipOpening = true;
-    window.documentPictureInPicture.requestWindow({ ...PILL_SIZE }).then((pipWindow) => {
+    window.documentPictureInPicture.requestWindow({ ...pillSize() }).then((pipWindow) => {
       state.pipWindow = pipWindow;
       state.expanded = false;
       // The new document has no artwork yet; forget the URL shown in the previous
       // window so the next update loads the artwork and palette again.
       state.artworkUrl = "";
+      pillFit.key = "";
+      pillFit.overflow = false;
       buildPipDocument(pipWindow.document);
       updateFromPlayer();
       if (!state.refreshTimer) state.refreshTimer = window.setInterval(updateFromPlayer, REFRESH_MS);

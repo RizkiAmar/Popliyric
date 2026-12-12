@@ -1,5 +1,15 @@
 # Changelog
 
+## [2.0.1] - Unreleased
+
+Compact player refinements. Lyric, track, and playback logic are unchanged.
+
+### Changed
+
+- Long lyric lines in the compact player are no longer cut off with an ellipsis. The text shrinks from 16 px to 13 px to fit (up to three lines), and a line that still does not fit scrolls along with the highlight so the part being sung stays visible. The track title in the no-lyrics view shrinks the same way.
+- The compact player can be widened by dragging its side, from 390 px up to 700 px. Its height stays fixed, and the chosen width is remembered the next time the player opens or collapses. The expanded view keeps its fixed size.
+- The background behind the vinyl is gently lightened in its own colour, and the record has a thin rim of light, so the black vinyl stands out without a patch of a different colour; the lyric area stays dark for readable white text.
+
 ## [2.0.0] - 2026-11-21
 
 Redesigned player interface. Lyrics still come from Spotify's lyrics service (line-synced or unsynchronized); lyric, track, and playback logic are unchanged. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
