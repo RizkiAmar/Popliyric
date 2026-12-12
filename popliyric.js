@@ -4,6 +4,10 @@
   const DEFAULT_SURFACE = "#17191f";
   const PILL_SIZE = { width: 390, height: 82 };
   const EXPANDED_SIZE = { width: 460, height: 352 };
+  // The compact player can be widened by hand (height stays fixed); the chosen
+  // width is remembered per viewer in localStorage.
+  const PILL_MAX_WIDTH = 700;
+  const PILL_WIDTH_KEY = "popliyric:pill-width";
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
   const DEFAULT_PASTEL = "#c9d6de";
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
@@ -44,8 +48,32 @@
     wipeFrame: 0,
     refreshTimer: 0,
     artworkUrl: "",
-    artworkColors: new Map()
+    artworkColors: new Map(),
+    pillWidth: loadPillWidth()
   };
+
+  function clampPillWidth(width) {
+    return Math.round(Math.max(PILL_SIZE.width, Math.min(PILL_MAX_WIDTH, width)));
+  }
+
+  function loadPillWidth() {
+    try {
+      const saved = Number(localStorage.getItem(PILL_WIDTH_KEY));
+      if (Number.isFinite(saved) && saved > 0) return clampPillWidth(saved);
+    } catch (_) {}
+    return PILL_SIZE.width;
+  }
+
+  function savePillWidth(width) {
+    const next = clampPillWidth(width);
+    if (next === state.pillWidth) return;
+    state.pillWidth = next;
+    try { localStorage.setItem(PILL_WIDTH_KEY, String(next)); } catch (_) {}
+  }
+
+  function pillSize() {
+    return { width: state.pillWidth, height: PILL_SIZE.height };
+  }
 
   function normalizeImage(url) {
     if (!url) return "";
@@ -817,8 +845,10 @@
     win.resizeTo(size.width + frameWidth, size.height + frameHeight);
   }
 
-  // Document PiP cannot disable manual resizing, so the window snaps back to
-  // the size of the current view shortly after the user stops resizing it.
+  // Document PiP cannot disable manual resizing, so the window snaps back
+  // shortly after the user stops resizing it: the expanded view keeps its fixed
+  // size, while the compact view keeps its height and accepts any width from
+  // 390 to 700 px, which is remembered.
   function lockWindowSize(win) {
     let timer = 0;
     let streak = 0;
@@ -827,7 +857,12 @@
       win.clearTimeout(timer);
       timer = win.setTimeout(() => {
         if (state.pipWindow !== win || win.closed) return;
-        const target = state.expanded ? EXPANDED_SIZE : PILL_SIZE;
+        let target = EXPANDED_SIZE;
+        if (!state.expanded) {
+          const width = clampPillWidth(win.innerWidth);
+          if (Math.abs(width - win.innerWidth) <= 2) savePillWidth(width);
+          target = { width, height: PILL_SIZE.height };
+        }
         if (Math.abs(win.innerWidth - target.width) <= 2 && Math.abs(win.innerHeight - target.height) <= 2) {
           streak = 0;
           return;
@@ -852,7 +887,7 @@
       button.setAttribute("aria-expanded", String(expanded));
     }
     if (resize && typeof win.resizeTo === "function") {
-      const requested = expanded ? EXPANDED_SIZE : PILL_SIZE;
+      const requested = expanded ? EXPANDED_SIZE : pillSize();
       try {
         resizeToInner(win, requested);
         window.setTimeout(() => {
@@ -899,9 +934,9 @@
              opaque rectangle and a rounded shape inside it leaves dark corners.
              The max size keeps the layout from stretching while the window is
              being resized; the window then snaps back to its fixed size. */
-          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_SIZE.width}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: linear-gradient(90deg, var(--pastel) 0px, var(--pastel) 112px, var(--c1) 132px, var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s, --pastel .55s; }
-          /* The pastel zone behind the vinyl ends in pixels (not percent) so it stays
-             clear of the lyric text at every window width. */
+          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_MAX_WIDTH}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: radial-gradient(circle at 84px 50%, var(--pastel) 0, var(--pastel) 36px, transparent 52px), linear-gradient(90deg, var(--c1), var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s, --pastel .55s; }
+          /* A round pastel glow centred on the vinyl (centre 84px, 41px) fades out by
+             136px, where the lyric text starts, at every window width. */
 
           /* Shared artwork frame with a neutral placeholder underneath the image. */
           .art-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: linear-gradient(135deg, #2c3a44, #1a232b); }
@@ -1139,7 +1174,7 @@
       return;
     }
     state.pipOpening = true;
-    window.documentPictureInPicture.requestWindow({ ...PILL_SIZE }).then((pipWindow) => {
+    window.documentPictureInPicture.requestWindow({ ...pillSize() }).then((pipWindow) => {
       state.pipWindow = pipWindow;
       state.expanded = false;
       // The new document has no artwork yet; forget the URL shown in the previous
