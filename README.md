@@ -7,7 +7,9 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 - **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays, softly lit against the background), the current lyric line in the middle, and an expand button. Long lines shrink to fit or scroll with the highlight instead of being cut off.
 - **Expanded view:** large artwork, a **Next** chip showing the upcoming track, a glass **Lyrics** panel that follows the current line, and a bottom bar with title, artist, Previous, Play/Pause, Next, and playback progress.
 - **Word-by-word lyrics** (karaoke): when word-timed lyrics are available, each word fills from left to right as it is sung, in both the pill and the expanded view. Background vocals appear as a smaller line in the expanded view, and lines sung by a second voice are aligned to the right.
-- Line-synchronized lyrics with a vertical highlight when only line timing is available; unsynchronized lyrics are shown without it.
+- **Estimated word timing** for lyrics that only have line timing: each line's time is spread over its words so they still fill from left to right. It is an approximation, noted in the credits; switch it off or on with the **≈** button in the Lyrics panel.
+- The word being sung lifts slightly and settles once it ends (not with the system **reduce motion** setting).
+- Unsynchronized lyrics are shown without a highlight.
 - Title and artist when no lyrics are available.
 - A background gradient built from two or three colors of the album artwork, kept dark enough for readable white text.
 - Respects the system **reduce motion** setting (the vinyl stops spinning and transitions are skipped).
