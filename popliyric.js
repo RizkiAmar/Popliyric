@@ -972,6 +972,9 @@
   const lrcredMemory = new Map();
   const lrcredInFlight = new Map();
   let lrcredBlockedUntil = 0;
+  // Some Spotify builds answer the Web API without external_ids; after one such
+  // answer the ISRC lookup is skipped for the rest of the session.
+  let isrcWebApiUsable = true;
 
   function rememberLrcred(trackId, entry) {
     lrcredMemory.delete(trackId);
@@ -987,11 +990,14 @@
       const candidate = typeof value === "string" ? value.trim().toUpperCase() : "";
       if (/isrc/i.test(key) && ISRC_PATTERN.test(candidate)) return candidate;
     }
+    if (!isrcWebApiUsable || typeof Spicetify.CosmosAsync?.get !== "function") return "";
     try {
-      const track = await Spicetify.CosmosAsync?.get?.(`https://api.spotify.com/v1/tracks/${trackId}`);
+      const track = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/tracks/${trackId}`);
       const isrc = String(track?.external_ids?.isrc || "").trim().toUpperCase();
       if (ISRC_PATTERN.test(isrc)) return isrc;
     } catch (_) {}
+    isrcWebApiUsable = false;
+    console.info("[Popliyric] Spotify did not provide an ISRC; lrc.red is searched by title and artist for this session.");
     return "";
   }
 
