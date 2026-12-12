@@ -4,7 +4,7 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 
 ## Features
 
-- **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays, with a soft glow in the artwork's colors behind it), the current lyric line in the middle, and an expand button. Long lines shrink to fit or scroll with the highlight instead of being cut off.
+- **Compact pill:** square album artwork with a vinyl record sliding out from behind it (it spins while music plays, softly lit against the background), the current lyric line in the middle, and an expand button. Long lines shrink to fit or scroll with the highlight instead of being cut off.
 - **Expanded view:** large artwork, a **Next** chip showing the upcoming track, a glass **Lyrics** panel that follows the current line, and a bottom bar with title, artist, Previous, Play/Pause, Next, and playback progress.
 - Synchronized lyrics with a vertical highlight that follows the current line; unsynchronized lyrics are shown without it.
 - Title and artist when Spotify does not provide lyrics.

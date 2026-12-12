@@ -9,7 +9,6 @@
   const PILL_MAX_WIDTH = 700;
   const PILL_WIDTH_KEY = "popliyric:pill-width";
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
-  const DEFAULT_PASTEL = "#c9d6de";
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
   const REFRESH_MS = 500;
@@ -456,14 +455,6 @@
     return `hsl(${Math.round(hue)} ${Math.round(darkSaturation * 100)}% ${Math.round(darkLightness * 100)}%)`;
   }
 
-  // A soft, light tint of an artwork color for the area behind the vinyl, so the
-  // black record stands out. Never sits under text.
-  function toPastel({ hue, saturation }) {
-    const isGray = saturation < 0.12;
-    const pastelSaturation = isGray ? 0.08 : Math.max(0.3, Math.min(0.6, saturation * 0.75));
-    return `hsl(${Math.round(hue)} ${Math.round(pastelSaturation * 100)}% 78%)`;
-  }
-
   // Picks up to three dominant artwork colors whose hues are visibly distinct.
   function extractArtworkPalette(image) {
     const canvas = document.createElement("canvas");
@@ -514,7 +505,7 @@
       const [only] = palette;
       palette.push({ ...only, hue: (only.hue + 18) % 360, lightness: only.lightness * 0.6 });
     }
-    return { colors: palette.map(toReadableDark), pastel: toPastel(palette[0]) };
+    return { colors: palette.map(toReadableDark) };
   }
 
   function applyPalette(island, palette) {
@@ -525,7 +516,6 @@
     island.style.setProperty("--c1", first);
     island.style.setProperty("--c2", second);
     island.style.setProperty("--c3", third);
-    island.style.setProperty("--pastel", palette?.pastel || DEFAULT_PASTEL);
   }
 
   function applyArtworkColor(url) {
@@ -978,9 +968,7 @@
           @property --accent { syntax: "<color>"; inherits: true; initial-value: #7c8493; }
           @property --c1 { syntax: "<color>"; inherits: true; initial-value: #46535c; }
           @property --c2 { syntax: "<color>"; inherits: true; initial-value: #2f3d47; }
-          @property --c3 { syntax: "<color>"; inherits: true; initial-value: #1f2a32; }
-          @property --pastel { syntax: "<color>"; inherits: true; initial-value: ${DEFAULT_PASTEL}; }
-          :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; }
+          @property --c3 { syntax: "<color>"; inherits: true; initial-value: #1f2a32; }          :root { color-scheme: dark; font-family: Inter, "Segoe UI", sans-serif; }
           * { box-sizing: border-box; }
           html, body { width: 100%; height: 100%; margin: 0; overflow: hidden; background: #0b0d10; color: #fff; }
           body { padding: 0; font-family: Inter, "Segoe UI", sans-serif; }
@@ -990,9 +978,10 @@
              opaque rectangle and a rounded shape inside it leaves dark corners.
              The max size keeps the layout from stretching while the window is
              being resized; the window then snaps back to its fixed size. */
-          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_MAX_WIDTH}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: radial-gradient(circle at 84px 50%, var(--pastel) 0, var(--pastel) 36px, transparent 52px), linear-gradient(90deg, var(--c1), var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s, --pastel .55s; }
-          /* A round pastel glow centred on the vinyl (centre 84px, 41px) fades out by
-             136px, where the lyric text starts, at every window width. */
+          #island { --accent: ${DEFAULT_ACCENT}; --surface: ${DEFAULT_SURFACE}; position: relative; isolation: isolate; width: 100%; height: 100%; max-width: ${PILL_MAX_WIDTH}px; max-height: ${PILL_SIZE.height}px; overflow: hidden; color: #fff; background-color: var(--surface); background-image: radial-gradient(circle at 84px 50%, color-mix(in srgb, color-mix(in srgb, var(--c1), white 35%) 55%, transparent) 0, color-mix(in srgb, var(--c1) 0%, transparent) 62px), linear-gradient(90deg, var(--c1), var(--c2) 60%, var(--c3)); box-shadow: inset 0 1px #ffffff1f; transition: --accent .55s, --c1 .55s, --c2 .55s, --c3 .55s; }
+          /* Behind the vinyl (centre 84px, 41px) the background's own colour is gently
+             lightened with no solid core, so the record stands out without a patch of a
+             different colour; it has faded out by the time the lyric text starts. */
 
           /* Shared artwork frame with a neutral placeholder underneath the image. */
           .art-frame { position: relative; display: flex; align-items: center; justify-content: center; overflow: hidden; background: linear-gradient(135deg, #2c3a44, #1a232b); }
@@ -1012,7 +1001,7 @@
           .collapsed-view:active { cursor: grabbing; }
           /* Compact player: 390 x 82; artwork is as tall as the window. */
           .pill-cover { position: absolute; z-index: 2; left: 0; top: 0; width: 82px; height: 82px; box-shadow: 5px 0 12px #0006; }
-          .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; }
+          .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2), 0 0 0 1px rgba(0, 0, 0, .4), 0 3px 12px rgba(0, 0, 0, .55), 0 0 10px rgba(255, 255, 255, .08); }
           .collapsed-copy { position: absolute; left: 136px; right: 56px; top: 0; bottom: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; min-width: 0; text-align: center; }
           /* Auto-fit: the lyric shrinks from 16px to 13px (2 lines, then 3) to fit the
              54px viewport; text that still does not fit scrolls with the wipe. */
