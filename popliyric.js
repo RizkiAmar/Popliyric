@@ -369,9 +369,38 @@
     return lines;
   }
 
+  // ---------------------------------------------------------------------------
+  // Track matching for title-based lookups (LRCLIB, lrc.red).
+  // ---------------------------------------------------------------------------
+  // Lowercase, no accents, no "(feat. ...)"/"[...]" or " - Remastered" suffixes.
+  function normalizeTitle(value) {
+    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
+      .replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+-\s+.*$/, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  function primaryArtist(artists) {
+    return String(artists || "").split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0].trim();
+  }
+
+  // A candidate matches when its title and artist match (allowing extra words
+  // such as "Remastered") and, when both durations are known, they differ by at
+  // most 2 seconds.
+  function matchesTrack(candidate, track, durationSeconds) {
+    if (!candidate || !track) return false;
+    const duration = Number(candidate.duration);
+    if (durationSeconds && Number.isFinite(duration) && duration > 0 && Math.abs(duration - durationSeconds) > 2) return false;
+    const title = normalizeTitle(track.title);
+    const candidateTitle = normalizeTitle(candidate.title);
+    if (!title || !candidateTitle || !(candidateTitle === title || candidateTitle.includes(title) || title.includes(candidateTitle))) return false;
+    const artist = normalizeTitle(primaryArtist(track.artist));
+    const candidateArtist = normalizeTitle(candidate.artist);
+    return !artist || !candidateArtist || candidateArtist.includes(artist) || artist.includes(candidateArtist);
+  }
+
   // Node (unit tests): expose the pure parsers and stop before touching the DOM.
   if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
-    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc };
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack };
     return;
   }
 
@@ -816,17 +845,6 @@
     while (lrclibMemory.size > SPICY_MEMORY_LIMIT) lrclibMemory.delete(lrclibMemory.keys().next().value);
   }
 
-  // Lowercase, no accents, no "(feat. …)"/"[…]" or " - Remastered" suffixes.
-  function normalizeTitle(value) {
-    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
-      .replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+-\s+.*$/, "")
-      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
-  }
-
-  function primaryArtist(artists) {
-    return String(artists || "").split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0].trim();
-  }
-
   async function lrclibGet(path, params) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
@@ -857,17 +875,9 @@
   // Best record: same title and artist, duration within 2 s, preferring word
   // timing, then line timing, then plain text.
   function pickLrclibRecord(records, track, durationSeconds) {
-    const title = normalizeTitle(track.title);
-    const artist = normalizeTitle(primaryArtist(track.artist));
     return records
-      .filter((record) => {
-        if (!record || typeof record !== "object" || record.instrumental) return false;
-        if (durationSeconds && Number.isFinite(record.duration) && Math.abs(record.duration - durationSeconds) > 2) return false;
-        const recordTitle = normalizeTitle(record.trackName);
-        if (!recordTitle || !title || !(recordTitle === title || recordTitle.includes(title) || title.includes(recordTitle))) return false;
-        const recordArtist = normalizeTitle(record.artistName);
-        return !artist || !recordArtist || recordArtist.includes(artist) || artist.includes(recordArtist);
-      })
+      .filter((record) => record && typeof record === "object" && !record.instrumental &&
+        matchesTrack({ title: record.trackName, artist: record.artistName, duration: record.duration }, track, durationSeconds))
       .map((record) => ({
         record,
         score: (record.hasWordSync ? 4 : 0) + (record.syncedLyrics ? 2 : 0) + (record.plainLyrics ? 1 : 0) -
