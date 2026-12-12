@@ -685,10 +685,24 @@
     const position = karaokePosition();
     const reduceMotion = Boolean(win.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     for (const target of karaoke.targets) updateKaraokeTarget(target, position, reduceMotion);
+    scrollPillToWord(win.document);
     if (state.isPlaying && !karaoke.frame) {
       karaoke.frameWindow = win;
       karaoke.frame = win.requestAnimationFrame(karaokeFrame);
     }
+  }
+
+  // Word-mode version of the compact scroll fallback: a line too long to fit at
+  // 13 px follows the word being sung instead of the line's overall progress.
+  function scrollPillToWord(doc) {
+    if (!pillFit.overflow) return;
+    const preview = doc.getElementById("small-primary");
+    const target = karaoke.targets.find((candidate) => candidate.spans[0]?.parentElement === preview);
+    const span = target?.spans[Math.max(0, target.cursor)];
+    if (!preview || !span) return;
+    const bottom = span.offsetTop - preview.offsetTop + span.offsetHeight;
+    const offset = Math.max(0, Math.min(pillFit.scrollRange, bottom - pillFit.viewportHeight * 0.6));
+    preview.style.transform = `translateY(${(-offset).toFixed(1)}px)`;
   }
 
   function karaokeFrame() {
@@ -1105,6 +1119,8 @@
         preview.dataset.lineKey = key;
         buildWordSpans(doc, preview, line.words);
         karaoke.dirty = true;
+        // Line changes in word mode come from the animation loop; fit right away.
+        fitPillText();
       }
       return;
     }
