@@ -1156,9 +1156,13 @@
 
   function resetKaraokeTargets() {
     for (const target of karaoke.targets) {
-      for (const span of target.spans) span.style.removeProperty("--w");
+      for (const span of target.spans) {
+        span.style.removeProperty("--w");
+        span.classList.remove("now");
+      }
       target.cursor = -1;
       target.done = -1;
+      target.singing = -1;
     }
   }
 
@@ -1171,7 +1175,7 @@
     if (!win || win.closed || !line?.words) return;
     const doc = win.document;
     const add = (spans, words) => {
-      if (words?.length && spans.length === words.length) karaoke.targets.push({ spans: [...spans], words, cursor: -1, done: -1 });
+      if (words?.length && spans.length === words.length) karaoke.targets.push({ spans: [...spans], words, cursor: -1, done: -1, singing: -1 });
     };
     const preview = doc.getElementById("small-primary");
     if (preview?.classList.contains("word-mode")) add(preview.querySelectorAll(".word"), line.words);
@@ -1203,9 +1207,13 @@
     let index = target.cursor;
     if (index >= words.length || (index >= 0 && words[index].start > position)) {
       // Moved backwards (seek): clear the line and recompute from the start.
-      for (const span of spans) span.style.removeProperty("--w");
+      for (const span of spans) {
+        span.style.removeProperty("--w");
+        span.classList.remove("now");
+      }
       index = -1;
       target.done = -1;
+      target.singing = -1;
     }
     while (index + 1 < words.length && words[index + 1].start <= position) index += 1;
     for (let previous = target.done + 1; previous < index; previous += 1) spans[previous].style.setProperty("--w", KARAOKE_FULL);
@@ -1215,6 +1223,13 @@
       spans[index].style.setProperty("--w", `${(progress * 120 - 10).toFixed(1)}%`);
     }
     target.cursor = index;
+    // The word being sung lifts slightly ("now") and settles once it ends.
+    const singing = index >= 0 && position < words[index].end ? index : -1;
+    if (target.singing !== singing) {
+      if (target.singing >= 0) spans[target.singing]?.classList.remove("now");
+      if (singing >= 0) spans[singing].classList.add("now");
+      target.singing = singing;
+    }
   }
 
   function applyWordWipe() {
@@ -1674,13 +1689,19 @@
         : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
   }
 
+  // Word spans are inline-block (so the word being sung can move); spaces stay
+  // outside the spans as text so lines still wrap between words.
   function buildWordSpans(doc, container, words) {
-    container.replaceChildren(...words.map((word) => {
+    const nodes = [];
+    for (const word of words) {
       const span = doc.createElement("span");
       span.className = "word";
-      span.textContent = word.text;
-      return span;
-    }));
+      span.textContent = word.text.trimEnd();
+      nodes.push(span);
+      const space = word.text.slice(word.text.trimEnd().length);
+      if (space) nodes.push(doc.createTextNode(space));
+    }
+    container.replaceChildren(...nodes);
   }
 
   // Attribution (required by the Spicy Lyrics terms; LRCLIB is credited too):
@@ -2145,6 +2166,10 @@
              each word (-10% = not sung yet, 110% = fully sung). */
           .lyric-preview.word-mode { background: none; }
           .lyric-preview.word-mode.opposite { opacity: .85; }
+          /* Words are inline-block so the one being sung can lift ("now"); it eases
+             back down once the word ends. */
+          .word { display: inline-block; transform-origin: 50% 85%; transition: transform .2s cubic-bezier(.3, 1.6, .5, 1); }
+          .lyric-preview.word-mode .word.now, #lyrics-list.word-mode .lyric-line.active .word.now { transform: translateY(-2px) scale(1.07); }
           .lyric-preview.word-mode .word, #lyrics-list.word-mode .lyric-line.active .word { background-image: linear-gradient(90deg, #fff calc(var(--w, -10%) - 10%), #ffffff73 calc(var(--w, -10%) + 10%)); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
           #island[data-mode="track-info"] .fallback-copy { display: block; }
@@ -2235,7 +2260,7 @@
           @media (max-width: 420px) { #island.expanded .left-col { display: none; } }
           @media (max-height: 300px) { #island.expanded .row-top { display: none; } #island.expanded .expanded-view { padding: 6px; justify-content: center; } #island.expanded .now-bar { height: auto; gap: 6px; padding: 6px 12px; } #island.expanded .bar-collapse { display: inline-flex; } }
           @media (max-height: 130px) { #island.expanded .progress-row { display: none; } }
-          @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } .vinyl { animation: none !important; } }
+          @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } .vinyl { animation: none !important; } .word.now { transform: none !important; } }
         </style>
       </head>
       <body>
