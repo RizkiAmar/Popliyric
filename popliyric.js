@@ -398,9 +398,61 @@
     return !artist || !candidateArtist || candidateArtist.includes(artist) || artist.includes(candidateArtist);
   }
 
+  // ---------------------------------------------------------------------------
+  // Estimated word timing for line-synced lyrics: each line's time is spread
+  // over its words in proportion to an estimate of their syllables, so a line
+  // without word timing still sweeps left to right. It is an approximation and
+  // is labelled as such in the player.
+  // ---------------------------------------------------------------------------
+  const CJK_PATTERN = /[぀-ヿ㐀-鿿가-힯豈-﫿]/;
+  const ESTIMATE_MS_PER_SYLLABLE = 450;
+
+  function estimateSyllables(word) {
+    const clean = String(word).toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    if (!clean) return 0;
+    if (CJK_PATTERN.test(clean)) return clean.length;
+    const vowelGroups = clean.normalize("NFKD").replace(/[̀-ͯ]/g, "").match(/[aeiouy]+/g);
+    return Math.max(1, vowelGroups ? vowelGroups.length : 1);
+  }
+
+  // Words with their trailing spaces; a CJK line written without spaces is split
+  // per character.
+  function splitLineWords(text) {
+    const tokens = String(text || "").trim().match(/\S+\s*/g) || [];
+    if (tokens.length === 1 && CJK_PATTERN.test(tokens[0]) && tokens[0].trim().length > 1) return [...tokens[0].trim()];
+    return tokens;
+  }
+
+  function estimateWordTimings(lines, durationMs) {
+    return lines.map((line, index) => {
+      if (!line || line.start === null || !line.text || line.words) return line;
+      const next = lines.slice(index + 1).find((candidate) => candidate?.start !== null && candidate.start > line.start);
+      const end = line.end > line.start ? line.end
+        : next ? next.start
+          : durationMs > line.start ? durationMs : line.start + 4000;
+      const tokens = splitLineWords(line.text);
+      if (!tokens.length) return line;
+      const weights = tokens.map((token) => estimateSyllables(token) + 0.35);
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      // Singing rarely takes more than ~0.45 s per syllable, so a long pause before
+      // the next line (an instrumental break) does not stretch the sweep.
+      const available = end - line.start;
+      const span = Math.max(Math.min(available * 0.92, total * ESTIMATE_MS_PER_SYLLABLE + 300), Math.min(available, 600));
+      let cursor = line.start;
+      const words = tokens.map((token, wordIndex) => {
+        const length = (span * weights[wordIndex]) / total;
+        const start = Math.round(cursor);
+        cursor += length;
+        const text = wordIndex === tokens.length - 1 ? token.trimEnd() : token;
+        return { text, start, end: Math.round(cursor), parts: [{ start, end: Math.round(cursor), length: Math.max(1, text.trim().length) }] };
+      });
+      return { ...line, end: Math.round(line.start + span), words, opposite: false, estimated: true };
+    });
+  }
+
   // Node (unit tests): expose the pure parsers and stop before touching the DOM.
   if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
-    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack };
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings };
     return;
   }
 
