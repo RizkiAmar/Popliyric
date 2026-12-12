@@ -1487,7 +1487,8 @@
       list.dataset.uri = listKey;
       list.parentElement.scrollTop = 0;
       list.replaceChildren(...state.lyrics.map((line, index) => buildLyricLine(doc, line, index, wordMode)));
-      const credits = wordMode ? buildCredits(doc, state.lyricsCredits) : null;
+      // Credits follow the source (Spicy Lyrics or LRCLIB), also for line-synced results.
+      const credits = buildCredits(doc, state.lyricsCredits);
       if (credits) list.append(credits);
       state.activeIndex = -1;
       karaoke.dirty = true;
@@ -1545,7 +1546,8 @@
     }));
   }
 
-  // Attribution required by the Spicy Lyrics terms: always the last item of the
+  // Attribution (required by the Spicy Lyrics terms; LRCLIB is credited too):
+  // always the last item of the
   // lyrics list. Names only (no avatars); empty rows are not rendered.
   function buildCredits(doc, credits) {
     if (!credits) return null;
@@ -1559,7 +1561,9 @@
     if (credits.writers?.length) addRow("Written by: ", credits.writers.join(", "));
     if (credits.maker) addRow("Made by: ", creditName(doc, credits.maker));
     if (credits.uploader) addRow("Uploaded by: ", creditName(doc, credits.uploader));
-    if (credits.provider) addRow("Provider: ", credits.provider);
+    if (credits.provider) {
+      addRow("Provider: ", credits.providerUrl ? creditName(doc, { username: credits.provider, url: credits.providerUrl }) : credits.provider);
+    }
     if (!rows.length) return null;
     const box = doc.createElement("div");
     box.className = "lyric-credits";
