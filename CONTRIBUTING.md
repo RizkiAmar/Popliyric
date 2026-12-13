@@ -47,6 +47,7 @@ Describe the user problem, expected behavior, and any effect on the compact or e
 
 - Keep each change focused and explain the reason for it.
 - Update the README or changelog when user-visible behavior changes.
-- Run a JavaScript syntax check and test the change inside Spotify when possible.
+- Run a JavaScript syntax check and `node --test tests/`, and test the change inside Spotify when possible.
+- Use invented text in test fixtures. Do not commit real lyrics or any Spicy Lyrics secret key (`sl_sk_...`).
 - Report which test cases were run and distinguish live results from static checks.
 - Keep changes focused on Popliyric and document user-visible changes in the README or changelog.

@@ -1,0 +1,91 @@
+{
+  "_note": "Invented test data in the Spicy Lyrics v1 response shape. Not real lyrics.",
+  "Body": {
+    "Type": "Syllable",
+    "SongWriters": ["Test Writer One", "  ", "Test Writer Two"],
+    "StartTime": 1.2,
+    "EndTime": 12.5,
+    "id": "fake-id",
+    "source": "spicy_lyrics",
+    "ids": { "spotify": "0000000000000000000000" },
+    "UploadAttribution": {
+      "Maker": { "username": "maker_example", "url": "https://example.com/maker", "avatar": "https://example.com/a.png" },
+      "Uploader": { "username": "uploader_example", "url": "javascript:alert(1)" }
+    },
+    "Content": [
+      {
+        "Type": "Vocal",
+        "OppositeAligned": true,
+        "Lead": {
+          "StartTime": 6.0,
+          "EndTime": 8.0,
+          "Syllables": [
+            { "Text": "Second", "IsPartOfWord": false, "StartTime": 6.0, "EndTime": 6.6 },
+            { "Text": "line", "IsPartOfWord": false, "StartTime": 6.6, "EndTime": 8.0 }
+          ]
+        }
+      },
+      {
+        "Type": "Vocal",
+        "OppositeAligned": false,
+        "Lead": {
+          "StartTime": 1.2,
+          "EndTime": 4.75,
+          "Syllables": [
+            { "Text": "Pa", "IsPartOfWord": true, "StartTime": 1.5, "EndTime": 1.8 },
+            { "Text": "per", "IsPartOfWord": false, "StartTime": 1.8, "EndTime": 2.1 },
+            { "Text": "lan", "IsPartOfWord": true, "StartTime": 2.1, "EndTime": 2.4 },
+            { "Text": "terns", "IsPartOfWord": false, "StartTime": 2.4, "EndTime": 3.0 },
+            { "Text": "glow", "IsPartOfWord": false, "StartTime": 3.0, "EndTime": 4.75 }
+          ]
+        },
+        "Background": [
+          {
+            "StartTime": 1.2,
+            "EndTime": 2.0,
+            "Syllables": [
+              { "Text": "ooh", "IsPartOfWord": false, "StartTime": 1.2, "EndTime": 2.0 }
+            ]
+          },
+          {
+            "StartTime": 3.2,
+            "EndTime": 4.0,
+            "Syllables": [
+              { "Text": "a", "IsPartOfWord": true, "StartTime": 3.2, "EndTime": 3.5 },
+              { "Text": "ha", "IsPartOfWord": false, "StartTime": 3.5, "EndTime": 4.0 }
+            ]
+          }
+        ]
+      },
+      {
+        "Type": "Vocal",
+        "Lead": {
+          "StartTime": 9.0,
+          "EndTime": 10.0,
+          "Syllables": [
+            { "Text": "", "IsPartOfWord": false, "StartTime": 9.0, "EndTime": 9.2 },
+            { "IsPartOfWord": false, "StartTime": 9.2, "EndTime": 9.4 },
+            { "Text": "bad", "IsPartOfWord": false, "StartTime": "9.4", "EndTime": 9.6 },
+            { "Text": "late", "IsPartOfWord": false, "StartTime": 9.8, "EndTime": 9.7 }
+          ]
+        }
+      },
+      {
+        "Type": "Vocal",
+        "Lead": {
+          "StartTime": 10.0,
+          "EndTime": 12.5,
+          "Syllables": [
+            { "Text": "kept", "IsPartOfWord": false, "StartTime": 10.0, "EndTime": 10.5 },
+            { "Text": "back", "IsPartOfWord": false, "StartTime": 9.0, "EndTime": 9.5 },
+            { "Text": "ward", "IsPartOfWord": false, "StartTime": 11.0, "EndTime": 12.5 }
+          ]
+        }
+      },
+      { "Type": "Instrumental", "StartTime": 12.5, "EndTime": 14.0 },
+      null
+    ]
+  },
+  "Status": 200,
+  "Type": "object"
+}

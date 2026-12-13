@@ -1,0 +1,72 @@
+# Invented test data in the Lyricsfile 1.0 shape used by LRCLIB. Not real lyrics.
+version: "1.0"
+metadata:
+  title: "Test Song"
+  artist: Test Artist
+  album: 'Test Album: Deluxe'
+  duration_ms: 64000
+plain: |
+  Paper lanterns glow
+  Second line here
+lines:
+- text: "Paper lanterns glow "
+  start_ms: 1000
+  end_ms: 3800
+  words:
+  - text: "Paper "
+    start_ms: 1000
+    end_ms: 1600
+  - text: "lanterns "
+    start_ms: 1600
+    end_ms: 2400
+  - text: "glow"
+    start_ms: 2400
+    end_ms: 3800
+- text: "It's a \"quoted\" line"
+  start_ms: 4000
+  end_ms: 6000
+  words:
+  - text: 'It''s'
+    start_ms: 4000
+    end_ms: 4400
+  - text: a
+    start_ms: 4400
+    end_ms: 4600
+  - text: "\"quoted\""
+    start_ms: 4600
+    end_ms: 5200
+  - text: line   # trailing comment
+    start_ms: 5200
+    end_ms: 6000
+- text: "あいう"
+  start_ms: 7000
+  end_ms: 8000
+  words:
+  - text: "あ"
+    start_ms: 7000
+    end_ms: 7300
+  - text: "い"
+    start_ms: 7300
+    end_ms: 7600
+  - text: "う"
+    start_ms: 7600
+    end_ms: 8000
+- text: "Broken words line"
+  start_ms: 9000
+  end_ms: 10000
+  words:
+  - text: ""
+    start_ms: 9000
+    end_ms: 9100
+  - text: "Broken"
+    start_ms: "9100"
+    end_ms: 9300
+  - text: "words"
+    start_ms: 9600
+    end_ms: 9500
+  - text: "kept"
+    start_ms: 9700
+    end_ms: 10000
+- text: "Line without word timing"
+  start_ms: 11000
+  end_ms: 12000

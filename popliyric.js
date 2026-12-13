@@ -1,5 +1,472 @@
 (async function PopliyricExtension() {
+  // ---------------------------------------------------------------------------
+  // Spicy Lyrics parser (pure functions, no DOM). Times in the API are seconds;
+  // the internal model uses milliseconds:
+  //   line = { start, end, text, words: [{ text, start, end, parts }], opposite, background? }
+  // `parts` keeps each syllable's timing so long notes wipe at their own pace.
+  // ---------------------------------------------------------------------------
+  const SPICY_PROVIDER_LABELS = { spicy_lyrics: "Spicy Lyrics (community)", apple_music: "Apple Music", spotify: "Spotify" };
+
+  function secondsToMs(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value * 1000) : null;
+  }
+
+  // Keeps well-formed syllables in time order; broken ones are dropped.
+  function parseSyllables(syllables) {
+    if (!Array.isArray(syllables)) return [];
+    const clean = [];
+    for (const syllable of syllables) {
+      if (!syllable || typeof syllable !== "object" || typeof syllable.Text !== "string") continue;
+      const text = syllable.Text.trim();
+      const start = secondsToMs(syllable.StartTime);
+      const end = secondsToMs(syllable.EndTime);
+      if (!text || start === null || end === null || end < start) continue;
+      if (clean.length && start < clean[clean.length - 1].start) continue;
+      // IsPartOfWord = true: this syllable continues into the next one without a space.
+      clean.push({ text, start, end, joinsNext: syllable.IsPartOfWord === true && !/\s$/.test(syllable.Text) });
+    }
+    return clean;
+  }
+
+  function syllablesToWords(syllables) {
+    const words = [];
+    let current = null;
+    syllables.forEach((syllable, index) => {
+      if (!current) current = { text: "", start: syllable.start, end: syllable.end, parts: [] };
+      current.text += syllable.text;
+      current.end = Math.max(current.end, syllable.end);
+      current.parts.push({ start: syllable.start, end: syllable.end, length: syllable.text.length });
+      if (!syllable.joinsNext || index === syllables.length - 1) {
+        words.push(current);
+        current = null;
+      }
+    });
+    words.forEach((word, index) => { if (index < words.length - 1) word.text += " "; });
+    return words;
+  }
+
+  function parseSpicyLine(item) {
+    if (!item || typeof item !== "object") return null;
+    if (item.Type !== undefined && item.Type !== "Vocal") return null;
+    // Use syllable times, not Lead.StartTime: with background vocals the line
+    // start can be earlier than the first lead syllable.
+    const words = syllablesToWords(parseSyllables(item.Lead?.Syllables));
+    if (!words.length) return null;
+    const background = [];
+    if (Array.isArray(item.Background)) {
+      for (const group of item.Background) {
+        const groupWords = syllablesToWords(parseSyllables(group?.Syllables));
+        if (!groupWords.length) continue;
+        if (background.length) background[background.length - 1].text += " ";
+        background.push(...groupWords);
+      }
+      background.sort((left, right) => left.start - right.start);
+    }
+    const line = {
+      start: words[0].start,
+      end: Math.max(...words.map((word) => word.end)),
+      text: words.map((word) => word.text).join(""),
+      words,
+      opposite: item.OppositeAligned === true
+    };
+    if (background.length) line.background = background;
+    return line;
+  }
+
+  function safeLinkUrl(value) {
+    if (typeof value !== "string" || !value.trim()) return "";
+    try {
+      const url = new URL(value.trim());
+      return url.protocol === "https:" || url.protocol === "http:" ? url.href : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  function parseSpicyCredits(body) {
+    const writers = Array.isArray(body.SongWriters)
+      ? body.SongWriters.filter((name) => typeof name === "string" && name.trim()).map((name) => name.trim())
+      : [];
+    const source = typeof body.source === "string" ? body.source.trim() : "";
+    const attribution = body.UploadAttribution && typeof body.UploadAttribution === "object" ? body.UploadAttribution : body;
+    const person = (value) => {
+      if (!value || typeof value !== "object") return null;
+      const username = typeof value.username === "string" ? value.username.trim() : "";
+      return username ? { username, url: safeLinkUrl(value.url) } : null;
+    };
+    const isCommunity = source === "spicy_lyrics";
+    return {
+      writers,
+      source,
+      provider: source ? (SPICY_PROVIDER_LABELS[source] || source) : "",
+      maker: isCommunity ? person(attribution.Maker || attribution.maker) : null,
+      uploader: isCommunity ? person(attribution.Uploader || attribution.uploader) : null
+    };
+  }
+
+  // Returns { ok: true, lines, credits } for valid syllable data, otherwise
+  // { ok: false, reason } so the caller can fall back to Spotify's lyrics.
+  function parseSpicyLyrics(payload) {
+    if (!payload || typeof payload !== "object") return { ok: false, reason: "not-object" };
+    if (payload.Status !== undefined && payload.Status !== 200) return { ok: false, reason: "status" };
+    const body = payload.Body;
+    if (!body || typeof body !== "object") return { ok: false, reason: "no-body" };
+    if (body.Type !== "Syllable") return { ok: false, reason: "not-syllable" };
+    if (!Array.isArray(body.Content)) return { ok: false, reason: "no-content" };
+    const lines = body.Content.map(parseSpicyLine).filter(Boolean).sort((left, right) => left.start - right.start);
+    if (!lines.length) return { ok: false, reason: "empty" };
+    return { ok: true, lines, credits: parseSpicyCredits(body) };
+  }
+
+  // Shape summary for diagnostics: structure only, never lyric text or keys.
+  function describeResponseShape(payload) {
+    if (!payload || typeof payload !== "object") return { type: typeof payload };
+    const body = payload.Body && typeof payload.Body === "object" ? payload.Body : null;
+    return {
+      Status: payload.Status,
+      Type: payload.Type,
+      keys: Object.keys(payload).slice(0, 12),
+      bodyType: body?.Type,
+      bodyKeys: body ? Object.keys(body).slice(0, 20) : null,
+      contentLength: Array.isArray(body?.Content) ? body.Content.length : null
+    };
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lyricsfile 1.0 (YAML) used by LRCLIB: `lines[]` with `text`, `start_ms`,
+  // `end_ms` and optional `words[]`. A small YAML reader for this subset only
+  // (block mappings and sequences, quoted and plain scalars, block scalars).
+  // ---------------------------------------------------------------------------
+  function parseYamlScalar(raw) {
+    let value = String(raw).trim();
+    if (!value) return null;
+    if (value.startsWith('"')) {
+      const escapes = { n: "\n", t: "\t", r: "\r", "0": "\0", '"': '"', "\\": "\\", "/": "/", " ": " " };
+      let out = "";
+      for (let i = 1; i < value.length; i += 1) {
+        const char = value[i];
+        if (char === '"') break;
+        if (char !== "\\") { out += char; continue; }
+        const next = value[++i];
+        if (next === "u" || next === "x") {
+          const size = next === "u" ? 4 : 2;
+          const code = parseInt(value.substr(i + 1, size), 16);
+          if (Number.isFinite(code)) out += String.fromCharCode(code);
+          i += size;
+        } else {
+          out += escapes[next] ?? next ?? "";
+        }
+      }
+      return out;
+    }
+    if (value.startsWith("'")) {
+      let out = "";
+      for (let i = 1; i < value.length; i += 1) {
+        if (value[i] === "'") {
+          if (value[i + 1] === "'") { out += "'"; i += 1; } else break;
+        } else out += value[i];
+      }
+      return out;
+    }
+    const comment = value.search(/\s#/);
+    if (comment >= 0) value = value.slice(0, comment).trimEnd();
+    if (value === "~" || value === "null") return null;
+    if (value === "true") return true;
+    if (value === "false") return false;
+    if (value === "[]") return [];
+    if (value === "{}") return {};
+    if (/^[-+]?\d+(\.\d+)?([eE][-+]?\d+)?$/.test(value)) return Number(value);
+    return value;
+  }
+
+  function parseYamlSubset(source) {
+    const lines = String(source).replace(/^﻿/, "").replace(/\r\n?/g, "\n").split("\n");
+    let index = 0;
+    const indentOf = (line) => line.length - line.trimStart().length;
+    const skippable = (line) => {
+      const trimmed = line.trim();
+      return !trimmed || trimmed.startsWith("#") || trimmed === "---" || trimmed === "...";
+    };
+    const skip = () => { while (index < lines.length && skippable(lines[index])) index += 1; };
+    const isDash = (content) => content === "-" || content.startsWith("- ");
+
+    const splitKey = (content) => {
+      let key;
+      let rest;
+      if (content.startsWith('"') || content.startsWith("'")) {
+        const quote = content[0];
+        const close = content.indexOf(quote, 1);
+        if (close < 0 || content[close + 1] !== ":") return null;
+        key = parseYamlScalar(content.slice(0, close + 1));
+        rest = content.slice(close + 2);
+      } else {
+        const match = /:(\s|$)/.exec(content);
+        if (!match) return null;
+        key = content.slice(0, match.index).trim();
+        rest = content.slice(match.index + 1);
+      }
+      return { key, rest: rest.trim() };
+    };
+
+    const blockScalar = (indicator, parentIndent) => {
+      const collected = [];
+      let contentIndent = -1;
+      while (index < lines.length) {
+        const line = lines[index];
+        if (line.trim() && indentOf(line) <= parentIndent) break;
+        if (line.trim() && contentIndent < 0) contentIndent = indentOf(line);
+        collected.push(line.trim() ? line.slice(Math.max(0, contentIndent)) : "");
+        index += 1;
+      }
+      while (collected.length && !collected[collected.length - 1]) collected.pop();
+      const text = indicator.startsWith(">") ? collected.join(" ").replace(/ {2,}/g, " ") : collected.join("\n");
+      return indicator.includes("-") ? text : `${text}\n`;
+    };
+
+    const value = (rest, ownerIndent) => {
+      if (/^[|>][-+]?$/.test(rest)) { return blockScalar(rest, ownerIndent); }
+      if (rest) return parseYamlScalar(rest);
+      skip();
+      if (index >= lines.length) return null;
+      const next = lines[index];
+      const nextIndent = indentOf(next);
+      if (nextIndent === ownerIndent && isDash(next.trim())) return sequence(nextIndent);
+      if (nextIndent > ownerIndent) return node();
+      return null;
+    };
+
+    const mapping = (indent) => {
+      const result = {};
+      for (;;) {
+        skip();
+        if (index >= lines.length) break;
+        const line = lines[index];
+        const lineIndent = indentOf(line);
+        if (lineIndent < indent) break;
+        if (lineIndent > indent) { index += 1; continue; }
+        const content = line.trim();
+        if (isDash(content)) break;
+        const pair = splitKey(content);
+        index += 1;
+        if (pair) result[pair.key] = value(pair.rest, indent);
+      }
+      return result;
+    };
+
+    const sequence = (indent) => {
+      const result = [];
+      for (;;) {
+        skip();
+        if (index >= lines.length) break;
+        const line = lines[index];
+        const content = line.trim();
+        if (indentOf(line) !== indent || !isDash(content)) break;
+        const after = content.slice(1);
+        if (!after.trim()) {
+          index += 1;
+          result.push(value("", indent));
+          continue;
+        }
+        const itemIndent = indent + 1 + (after.length - after.trimStart().length);
+        if (splitKey(after.trim())) {
+          // Re-read the dash line as the first key of a mapping at the item's indent.
+          lines[index] = " ".repeat(itemIndent) + after.trimStart();
+          result.push(mapping(itemIndent));
+        } else {
+          index += 1;
+          result.push(parseYamlScalar(after));
+        }
+      }
+      return result;
+    };
+
+    const node = () => {
+      skip();
+      if (index >= lines.length) return null;
+      const line = lines[index];
+      return isDash(line.trim()) ? sequence(indentOf(line)) : mapping(indentOf(line));
+    };
+
+    return node();
+  }
+
+  function msValue(value) {
+    return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.round(value) : null;
+  }
+
+  // Converts a Lyricsfile document to the internal line model. Lines with
+  // `words` become word-synced lines; lines with only times stay line-synced.
+  function lyricsfileToLines(source) {
+    let doc = null;
+    try { doc = typeof source === "string" ? parseYamlSubset(source) : source; } catch (_) { return null; }
+    if (!doc || typeof doc !== "object" || !Array.isArray(doc.lines)) return null;
+    if (!/^1(\.|$)/.test(String(doc.version ?? ""))) return null;
+    const lines = [];
+    for (const item of doc.lines) {
+      if (!item || typeof item !== "object") continue;
+      const lineText = typeof item.text === "string" ? item.text.trim() : "";
+      const words = [];
+      if (Array.isArray(item.words)) {
+        for (const word of item.words) {
+          if (!word || typeof word !== "object" || typeof word.text !== "string" || !word.text.trim()) continue;
+          const start = msValue(word.start_ms);
+          const end = msValue(word.end_ms);
+          if (start === null || end === null || end < start) continue;
+          if (words.length && start < words[words.length - 1].start) continue;
+          words.push({ text: word.text, start, end });
+        }
+      }
+      if (words.length) {
+        // Keep the source spacing when it already rebuilds the line (CJK lines have
+        // no spaces); otherwise put one space between words.
+        const joined = words.map((word) => word.text).join("");
+        const keepSpacing = lineText && joined.replace(/\s+/g, " ").trim() === lineText.replace(/\s+/g, " ");
+        words.forEach((word, wordIndex) => {
+          const isLast = wordIndex === words.length - 1;
+          word.text = keepSpacing ? (isLast ? word.text.trimEnd() : word.text) : word.text.trim() + (isLast ? "" : " ");
+          word.parts = [{ start: word.start, end: word.end, length: Math.max(1, word.text.trim().length) }];
+        });
+        lines.push({
+          start: words[0].start,
+          end: Math.max(...words.map((word) => word.end)),
+          text: words.map((word) => word.text).join("").trim(),
+          words,
+          opposite: false
+        });
+      } else if (lineText) {
+        lines.push({ start: msValue(item.start_ms), end: msValue(item.end_ms), text: lineText });
+      }
+    }
+    if (!lines.length) return null;
+    const timed = lines.filter((line) => line.start !== null);
+    timed.sort((left, right) => left.start - right.start);
+    const synced = timed.length > 1 && timed.length === lines.length;
+    return {
+      lines: synced ? timed : lines,
+      synced,
+      wordSynced: synced && timed.some((line) => line.words)
+    };
+  }
+
+  // LRC ("[mm:ss.xx] text") for line-synced fallbacks. Metadata tags are skipped,
+  // and a line with several timestamps is repeated at each of them.
+  function parseLrc(source) {
+    const lines = [];
+    for (const raw of String(source || "").replace(/\r\n?/g, "\n").split("\n")) {
+      const stamps = [];
+      let rest = raw;
+      let match;
+      while ((match = /^\s*\[(\d{1,3}):(\d{1,2})(?:[.:](\d{1,3}))?\]/.exec(rest))) {
+        const fraction = match[3] ? Number(match[3].padEnd(3, "0")) : 0;
+        stamps.push(Number(match[1]) * 60000 + Number(match[2]) * 1000 + fraction);
+        rest = rest.slice(match[0].length);
+      }
+      const text = rest.replace(/<\d{1,3}:\d{1,2}(?:[.:]\d{1,3})?>/g, "").trim();
+      if (!stamps.length || !text) continue;
+      for (const start of stamps) lines.push({ start, end: null, text });
+    }
+    lines.sort((left, right) => left.start - right.start);
+    return lines;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Track matching for title-based lookups (LRCLIB, lrc.red).
+  // ---------------------------------------------------------------------------
+  // Lowercase, no accents, no "(feat. ...)"/"[...]" or " - Remastered" suffixes.
+  function normalizeTitle(value) {
+    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
+      .replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+-\s+.*$/, "")
+      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
+  function primaryArtist(artists) {
+    return String(artists || "").split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0].trim();
+  }
+
+  // A candidate matches when its title and artist match (allowing extra words
+  // such as "Remastered") and, when both durations are known, they differ by at
+  // most 2 seconds.
+  function matchesTrack(candidate, track, durationSeconds) {
+    if (!candidate || !track) return false;
+    const duration = Number(candidate.duration);
+    if (durationSeconds && Number.isFinite(duration) && duration > 0 && Math.abs(duration - durationSeconds) > 2) return false;
+    const title = normalizeTitle(track.title);
+    const candidateTitle = normalizeTitle(candidate.title);
+    if (!title || !candidateTitle || !(candidateTitle === title || candidateTitle.includes(title) || title.includes(candidateTitle))) return false;
+    const artist = normalizeTitle(primaryArtist(track.artist));
+    const candidateArtist = normalizeTitle(candidate.artist);
+    return !artist || !candidateArtist || candidateArtist.includes(artist) || artist.includes(candidateArtist);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Estimated word timing for line-synced lyrics: each line's time is spread
+  // over its words in proportion to an estimate of their syllables, so a line
+  // without word timing still sweeps left to right. It is an approximation and
+  // is labelled as such in the player.
+  // ---------------------------------------------------------------------------
+  const CJK_PATTERN = /[぀-ヿ㐀-鿿가-힯豈-﫿]/;
+  const ESTIMATE_MS_PER_SYLLABLE = 450;
+
+  function estimateSyllables(word) {
+    const clean = String(word).toLocaleLowerCase().replace(/[^\p{L}\p{N}]/gu, "");
+    if (!clean) return 0;
+    if (CJK_PATTERN.test(clean)) return clean.length;
+    const vowelGroups = clean.normalize("NFKD").replace(/[̀-ͯ]/g, "").match(/[aeiouy]+/g);
+    return Math.max(1, vowelGroups ? vowelGroups.length : 1);
+  }
+
+  // Words with their trailing spaces; a CJK line written without spaces is split
+  // per character.
+  function splitLineWords(text) {
+    const tokens = String(text || "").trim().match(/\S+\s*/g) || [];
+    if (tokens.length === 1 && CJK_PATTERN.test(tokens[0]) && tokens[0].trim().length > 1) return [...tokens[0].trim()];
+    return tokens;
+  }
+
+  function estimateWordTimings(lines, durationMs) {
+    return lines.map((line, index) => {
+      if (!line || line.start === null || !line.text || line.words) return line;
+      const next = lines.slice(index + 1).find((candidate) => candidate?.start !== null && candidate.start > line.start);
+      const end = line.end > line.start ? line.end
+        : next ? next.start
+          : durationMs > line.start ? durationMs : line.start + 4000;
+      const tokens = splitLineWords(line.text);
+      if (!tokens.length) return line;
+      const weights = tokens.map((token) => estimateSyllables(token) + 0.35);
+      const total = weights.reduce((sum, weight) => sum + weight, 0);
+      // Singing rarely takes more than ~0.45 s per syllable, so a long pause before
+      // the next line (an instrumental break) does not stretch the sweep.
+      const available = end - line.start;
+      const span = Math.max(Math.min(available * 0.92, total * ESTIMATE_MS_PER_SYLLABLE + 300), Math.min(available, 600));
+      let cursor = line.start;
+      const words = tokens.map((token, wordIndex) => {
+        const length = (span * weights[wordIndex]) / total;
+        const start = Math.round(cursor);
+        cursor += length;
+        const text = wordIndex === tokens.length - 1 ? token.trimEnd() : token;
+        return { text, start, end: Math.round(cursor), parts: [{ start, end: Math.round(cursor), length: Math.max(1, text.trim().length) }] };
+      });
+      return { ...line, end: Math.round(line.start + span), words, opposite: false, estimated: true };
+    });
+  }
+
+  // Node (unit tests): expose the pure parsers and stop before touching the DOM.
+  if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings };
+    return;
+  }
+
   const LYRICS_HOST = "https://spclient.wg.spotify.com/color-lyrics/v2";
+  // Spicy Lyrics publishable key (sl_pk_...). It is public by design. Never put a
+  // secret key (sl_sk_...) in this file. Leave empty to skip Spicy Lyrics and use
+  // Spotify's line-synced lyrics only.
+  const SPICY_PUBLISHABLE_KEY = "sl_pk_0ZVkYkZz2K6AfeM4VzGY2AqPrRbYBwm1BWCSQJjZRi8";
+  const SPICY_API = "https://api.spicylyrics.org/v1/lyrics/";
+  const SPICY_TIMEOUT_MS = 5_000;
+  const SPICY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const SPICY_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+  const SPICY_STORED_LIMIT = 100;
+  const SPICY_MEMORY_LIMIT = 40;
   const DEFAULT_ACCENT = "#7c8493";
   const DEFAULT_SURFACE = "#17191f";
   const PILL_SIZE = { width: 390, height: 82 };
@@ -8,6 +475,8 @@
   // width is remembered per viewer in localStorage.
   const PILL_MAX_WIDTH = 700;
   const PILL_WIDTH_KEY = "popliyric:pill-width";
+  // Estimated word timing for line-synced lyrics; on unless the viewer turns it off.
+  const ESTIMATE_KEY = "popliyric:estimate-words";
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
@@ -34,6 +503,14 @@
     lyrics: [],
     lyricsStatus: "missing",
     lyricsSynced: false,
+    lyricsWordSynced: false,
+    lyricsCredits: null,
+    // Lines as the source sent them, kept so estimated word timing can be
+    // switched on or off without fetching again.
+    lyricsBase: null,
+    lyricsBaseWordSynced: false,
+    lyricsEstimated: false,
+    estimateEnabled: loadEstimateEnabled(),
     lyricsRequestInFlight: false,
     requestVersion: 0,
     lastLyricsAttemptAt: 0,
@@ -50,6 +527,35 @@
     artworkColors: new Map(),
     pillWidth: loadPillWidth()
   };
+
+  function loadEstimateEnabled() {
+    try { return localStorage.getItem(ESTIMATE_KEY) !== "off"; } catch (_) { return true; }
+  }
+
+  // Stores the lines from a source and, when they only have line timing and the
+  // viewer allows it, replaces them with estimated word timing.
+  function useLyrics(lines, synced, wordSynced) {
+    state.lyricsBase = lines;
+    state.lyricsBaseWordSynced = Boolean(wordSynced);
+    const estimate = state.estimateEnabled && synced && !wordSynced && lines.length > 1;
+    const durationMs = Number(Player.getDuration?.()) || state.durationMs;
+    state.lyrics = estimate ? estimateWordTimings(lines, durationMs) : lines;
+    state.lyricsWordSynced = Boolean((wordSynced || estimate) && lines.length);
+    state.lyricsEstimated = estimate;
+  }
+
+  function setEstimateEnabled(enabled) {
+    state.estimateEnabled = enabled;
+    try { localStorage.setItem(ESTIMATE_KEY, enabled ? "on" : "off"); } catch (_) {}
+    if (state.lyrics.length && state.lyricsBase && state.lyricsSynced) {
+      cancelWipeAnimation();
+      useLyrics(state.lyricsBase, true, state.lyricsBaseWordSynced);
+      state.activeIndex = -1;
+      karaoke.dirty = true;
+      karaoke.lastPosition = null;
+    }
+    renderAll();
+  }
 
   function clampPillWidth(width) {
     return Math.round(Math.max(PILL_SIZE.width, Math.min(PILL_MAX_WIDTH, width)));
@@ -237,11 +743,621 @@
     }
   }
 
+  // ---------------------------------------------------------------------------
+  // Spicy Lyrics: fetch with cache. Positive results are kept for up to 30 days
+  // in memory and IndexedDB; "no word-synced lyrics" is remembered for 10
+  // minutes in memory only. Concurrent requests for a track share one fetch.
+  // ---------------------------------------------------------------------------
+  const spicyMemory = new Map();
+  const spicyInFlight = new Map();
+  let spicyBlockedUntil = 0;
+  let spicyDbPromise = null;
+  let spicyKeyWarningShown = false;
+
+  function spicyKeyUsable() {
+    const key = typeof SPICY_PUBLISHABLE_KEY === "string" ? SPICY_PUBLISHABLE_KEY.trim() : "";
+    if (/^sl_sk_/i.test(key)) {
+      if (!spicyKeyWarningShown) console.warn("[Popliyric] A secret Spicy Lyrics key was found and is ignored. Use a publishable key (sl_pk_...).");
+      spicyKeyWarningShown = true;
+      return false;
+    }
+    return /^sl_pk_[A-Za-z0-9_-]{16,}$/.test(key);
+  }
+
+  function rememberSpicy(trackId, entry) {
+    spicyMemory.delete(trackId);
+    spicyMemory.set(trackId, entry);
+    while (spicyMemory.size > SPICY_MEMORY_LIMIT) spicyMemory.delete(spicyMemory.keys().next().value);
+  }
+
+  function openSpicyDb() {
+    if (spicyDbPromise) return spicyDbPromise;
+    spicyDbPromise = new Promise((resolve) => {
+      try {
+        const request = indexedDB.open("popliyric", 1);
+        request.onupgradeneeded = () => {
+          const store = request.result.createObjectStore("spicy", { keyPath: "trackId" });
+          store.createIndex("savedAt", "savedAt");
+        };
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+        request.onblocked = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
+    return spicyDbPromise;
+  }
+
+  function idbResult(request) {
+    return new Promise((resolve, reject) => {
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(request.error);
+    });
+  }
+
+  async function readStoredSpicy(trackId) {
+    const db = await openSpicyDb();
+    if (!db) return null;
+    try {
+      return (await idbResult(db.transaction("spicy").objectStore("spicy").get(trackId))) || null;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async function deleteStoredSpicy(trackId) {
+    const db = await openSpicyDb();
+    if (!db) return;
+    try { await idbResult(db.transaction("spicy", "readwrite").objectStore("spicy").delete(trackId)); } catch (_) {}
+  }
+
+  async function writeStoredSpicy(entry) {
+    const db = await openSpicyDb();
+    if (!db) return;
+    try {
+      const store = db.transaction("spicy", "readwrite").objectStore("spicy");
+      await idbResult(store.put(entry));
+      let excess = (await idbResult(store.count())) - SPICY_STORED_LIMIT;
+      if (excess <= 0) return;
+      // Drop the oldest entries until the store is back under its size limit.
+      const cursorRequest = store.index("savedAt").openCursor();
+      cursorRequest.onsuccess = () => {
+        const cursor = cursorRequest.result;
+        if (!cursor || excess <= 0) return;
+        cursor.delete();
+        excess -= 1;
+        cursor.continue();
+      };
+    } catch (error) {
+      console.warn("[Popliyric] Could not store Spicy Lyrics cache:", error?.message || error);
+    }
+  }
+
+  async function requestSpicyLyrics(trackId) {
+    const stored = await readStoredSpicy(trackId);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= SPICY_CACHE_TTL_MS) {
+      rememberSpicy(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(trackId);
+    if (Date.now() < spicyBlockedUntil) return null;
+
+    const rememberMissing = () => rememberSpicy(trackId, { trackId, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${SPICY_API}${encodeURIComponent(trackId)}`, {
+        headers: { Authorization: `Bearer ${SPICY_PUBLISHABLE_KEY.trim()}` },
+        signal: controller.signal
+      });
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        spicyBlockedUntil = Date.now() + (Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000);
+        console.warn("[Popliyric] Spicy Lyrics rate limit reached; using Spotify lyrics for now.");
+        return null;
+      }
+      if (response.status === 401 || response.status === 403) {
+        spicyBlockedUntil = Date.now() + 30 * 60 * 1000;
+        // The API explains the refusal (for example origin_not_allowed when the
+        // key's origin allowlist does not include https://xpui.app.spotify.com).
+        let reason = "";
+        try {
+          const body = (await response.json())?.Body;
+          reason = [body?.error, body?.message].filter((part) => typeof part === "string" && part).join(": ");
+        } catch (_) {}
+        console.warn(`[Popliyric] Spicy Lyrics rejected the request (HTTP ${response.status}${reason ? `, ${reason}` : ""}). Using Spotify lyrics; Spicy Lyrics is retried in 30 minutes or after restarting Spotify.`);
+        return null;
+      }
+      if (response.status === 404) {
+        console.info("[Popliyric] Spicy Lyrics has no word-synced lyrics for this track; using Spotify lyrics.");
+        rememberMissing();
+        return null;
+      }
+      if (!response.ok) {
+        console.warn("[Popliyric] Spicy Lyrics responded with HTTP", response.status);
+        return null;
+      }
+      let payload = null;
+      try { payload = await response.json(); } catch (_) {
+        console.warn("[Popliyric] Spicy Lyrics returned a response that is not JSON; using Spotify lyrics.");
+        rememberMissing();
+        return null;
+      }
+      const parsed = parseSpicyLyrics(payload);
+      if (!parsed.ok) {
+        if (parsed.reason !== "empty") {
+          console.warn(`[Popliyric] Unrecognised Spicy Lyrics response (${parsed.reason}); using Spotify lyrics.`, describeResponseShape(payload));
+        }
+        rememberMissing();
+        return null;
+      }
+      const entry = { trackId, savedAt: Date.now(), ttl: SPICY_CACHE_TTL_MS, data: { lines: parsed.lines, credits: parsed.credits } };
+      rememberSpicy(trackId, entry);
+      writeStoredSpicy(entry);
+      return entry.data;
+    } catch (error) {
+      console.warn("[Popliyric] Spicy Lyrics request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function fetchSpicyLyrics(trackId) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !spicyKeyUsable()) return Promise.resolve(null);
+    const cached = spicyMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (spicyInFlight.has(trackId)) return spicyInFlight.get(trackId);
+    const task = requestSpicyLyrics(trackId).catch(() => null).finally(() => spicyInFlight.delete(trackId));
+    spicyInFlight.set(trackId, task);
+    return task;
+  }
+
+  // ---------------------------------------------------------------------------
+  // LRCLIB (lrclib.net): free community lyrics, many with word timing. Looked
+  // up by title, artist, album and duration (LRCLIB matches within 2 s); the
+  // client identifies itself with the Lrclib-Client header as LRCLIB asks.
+  // Results share the IndexedDB cache under an "lrclib:" key.
+  // ---------------------------------------------------------------------------
+  const LRCLIB_API = "https://lrclib.net/api";
+  const LRCLIB_CLIENT = "Popliyric/2.1.0 (https://github.com/RizkiAmar/Popliyric)";
+  const LRCLIB_CREDITS = { writers: [], source: "lrclib", provider: "LRCLIB", providerUrl: "https://lrclib.net", maker: null, uploader: null };
+  const LRCLIB_LINE_TTL_MS = 24 * 60 * 60 * 1000;
+  const lrclibMemory = new Map();
+  const lrclibInFlight = new Map();
+  let lrclibBlockedUntil = 0;
+
+  function rememberLrclib(trackId, entry) {
+    lrclibMemory.delete(trackId);
+    lrclibMemory.set(trackId, entry);
+    while (lrclibMemory.size > SPICY_MEMORY_LIMIT) lrclibMemory.delete(lrclibMemory.keys().next().value);
+  }
+
+  async function lrclibGet(path, params) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${LRCLIB_API}${path}?${new URLSearchParams(params)}`, {
+        headers: { "Lrclib-Client": LRCLIB_CLIENT },
+        signal: controller.signal
+      });
+      if (response.status === 429) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
+        lrclibBlockedUntil = Date.now() + wait + Math.random() * 2000;
+        console.warn("[Popliyric] LRCLIB rate limit reached; trying it again later.");
+        return { status: 429 };
+      }
+      if (response.status === 404) return { status: 404 };
+      if (!response.ok) {
+        console.warn("[Popliyric] LRCLIB responded with HTTP", response.status);
+        return { status: response.status };
+      }
+      if (!/json/i.test(response.headers.get("Content-Type") || "")) return { status: 0 };
+      return { status: 200, body: await response.json() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  // Best record: same title and artist, duration within 2 s, preferring word
+  // timing, then line timing, then plain text.
+  function pickLrclibRecord(records, track, durationSeconds) {
+    return records
+      .filter((record) => record && typeof record === "object" && !record.instrumental &&
+        matchesTrack({ title: record.trackName, artist: record.artistName, duration: record.duration }, track, durationSeconds))
+      .map((record) => ({
+        record,
+        score: (record.hasWordSync ? 4 : 0) + (record.syncedLyrics ? 2 : 0) + (record.plainLyrics ? 1 : 0) -
+          (durationSeconds && Number.isFinite(record.duration) ? Math.abs(record.duration - durationSeconds) / 10 : 0)
+      }))
+      .sort((left, right) => right.score - left.score)[0]?.record || null;
+  }
+
+  function lrclibRecordToResult(record) {
+    if (!record || typeof record !== "object" || record.instrumental) return null;
+    if (record.hasWordSync && typeof record.lyricsfile === "string") {
+      const parsed = lyricsfileToLines(record.lyricsfile);
+      if (parsed?.wordSynced) return { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCLIB_CREDITS };
+    }
+    if (typeof record.syncedLyrics === "string") {
+      const lines = parseLrc(record.syncedLyrics);
+      if (lines.length > 1) return { lines, synced: true, wordSynced: false, credits: LRCLIB_CREDITS };
+    }
+    if (typeof record.plainLyrics === "string") {
+      const lines = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean)
+        .map((text) => ({ start: null, end: null, text }));
+      if (lines.length) return { lines, synced: false, wordSynced: false, credits: LRCLIB_CREDITS };
+    }
+    return null;
+  }
+
+  async function requestLrclibLyrics(trackId, track) {
+    const key = `lrclib:${trackId}`;
+    const stored = await readStoredSpicy(key);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
+      rememberLrclib(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(key);
+    if (Date.now() < lrclibBlockedUntil) return null;
+
+    const durationMs = Number(Player.getDuration?.());
+    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+    const artist = primaryArtist(track.artist);
+    try {
+      const params = { track_name: track.title, artist_name: artist };
+      if (track.album) params.album_name = track.album;
+      if (durationSeconds) params.duration = String(durationSeconds);
+      const direct = await lrclibGet("/get", params);
+      if (direct.status === 429) return null;
+      let record = direct.status === 200 ? direct.body : null;
+      // /get returns a single record that may lack word timing; search for a better one.
+      if (!record?.hasWordSync) {
+        const search = await lrclibGet("/search", { track_name: track.title, artist_name: artist });
+        if (search.status === 429 && !record) return null;
+        if (search.status === 200 && Array.isArray(search.body)) {
+          record = pickLrclibRecord(record ? [record, ...search.body] : search.body, track, durationSeconds) || record;
+        }
+      }
+      const data = lrclibRecordToResult(record);
+      if (!data) {
+        console.info("[Popliyric] LRCLIB has no lyrics for this track.");
+        rememberLrclib(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+        return null;
+      }
+      // Word-synced results last 30 days; others are rechecked daily in case word timing is added.
+      const entry = { trackId: key, savedAt: Date.now(), ttl: data.wordSynced ? SPICY_CACHE_TTL_MS : LRCLIB_LINE_TTL_MS, data };
+      rememberLrclib(trackId, entry);
+      writeStoredSpicy(entry);
+      return data;
+    } catch (error) {
+      console.warn("[Popliyric] LRCLIB request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    }
+  }
+
+  function fetchLrclibLyrics(trackId, track) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title || !track?.artist) return Promise.resolve(null);
+    const cached = lrclibMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (lrclibInFlight.has(trackId)) return lrclibInFlight.get(trackId);
+    const task = requestLrclibLyrics(trackId, track).catch(() => null).finally(() => lrclibInFlight.delete(trackId));
+    lrclibInFlight.set(trackId, task);
+    return task;
+  }
+
+  // ---------------------------------------------------------------------------
+  // lrc.red: word-timed lyrics keyed by ISRC ("free to read and to download, no
+  // account"; no published rate limits). Asked only when Spicy Lyrics and
+  // LRCLIB have no word timing, to keep the load on the service low. The ISRC
+  // comes from Spotify when available; otherwise lrc.red is searched by title
+  // and artist and at most two matching candidates are tried.
+  // ---------------------------------------------------------------------------
+  const LRCRED_BASE = "https://lrc.red";
+  const LRCRED_CREDITS = { writers: [], source: "lrcred", provider: "lrc.red", providerLabel: "Karaoke lyrics provided by ", providerUrl: "https://lrc.red", maker: null, uploader: null };
+  const ISRC_PATTERN = /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/;
+  const lrcredMemory = new Map();
+  const lrcredInFlight = new Map();
+  let lrcredBlockedUntil = 0;
+  // Some Spotify builds answer the Web API without external_ids; after one such
+  // answer the ISRC lookup is skipped for the rest of the session.
+  let isrcWebApiUsable = true;
+
+  function rememberLrcred(trackId, entry) {
+    lrcredMemory.delete(trackId);
+    lrcredMemory.set(trackId, entry);
+    while (lrcredMemory.size > SPICY_MEMORY_LIMIT) lrcredMemory.delete(lrcredMemory.keys().next().value);
+  }
+
+  // The recording's ISRC from Spotify's track metadata, or from Spotify's own
+  // Web API through Spicetify (external_ids.isrc); empty when unavailable.
+  async function readIsrc(trackId) {
+    const metadata = Player.data?.item?.metadata || {};
+    for (const [key, value] of Object.entries(metadata)) {
+      const candidate = typeof value === "string" ? value.trim().toUpperCase() : "";
+      if (/isrc/i.test(key) && ISRC_PATTERN.test(candidate)) return candidate;
+    }
+    if (!isrcWebApiUsable || typeof Spicetify.CosmosAsync?.get !== "function") return "";
+    try {
+      const track = await Spicetify.CosmosAsync.get(`https://api.spotify.com/v1/tracks/${trackId}`);
+      const isrc = String(track?.external_ids?.isrc || "").trim().toUpperCase();
+      if (ISRC_PATTERN.test(isrc)) return isrc;
+    } catch (_) {}
+    isrcWebApiUsable = false;
+    console.info("[Popliyric] Spotify did not provide an ISRC; lrc.red is searched by title and artist for this session.");
+    return "";
+  }
+
+  async function lrcredFetch(path, asJson) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+    try {
+      const response = await fetch(`${LRCRED_BASE}${path}`, { signal: controller.signal });
+      if (response.status === 429 || response.status === 503) {
+        const retryAfter = Number(response.headers.get("Retry-After"));
+        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
+        lrcredBlockedUntil = Date.now() + wait + Math.random() * 2000;
+        console.warn(`[Popliyric] lrc.red is busy (HTTP ${response.status}); trying it again later.`);
+        return { status: response.status };
+      }
+      if (!response.ok) return { status: response.status };
+      return { status: 200, body: asJson ? await response.json() : await response.text() };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  async function lrcredWordLyrics(isrc) {
+    if (!ISRC_PATTERN.test(isrc) || Date.now() < lrcredBlockedUntil) return null;
+    const file = await lrcredFetch(`/s/${encodeURIComponent(isrc)}.lyricsfile.yaml`, false);
+    if (file.status !== 200) return null;
+    const parsed = lyricsfileToLines(file.body);
+    return parsed?.wordSynced ? { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCRED_CREDITS } : null;
+  }
+
+  async function requestLrcredLyrics(trackId, track) {
+    const key = `lrcred:${trackId}`;
+    const stored = await readStoredSpicy(key);
+    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
+      rememberLrcred(trackId, stored);
+      return stored.data;
+    }
+    if (stored) deleteStoredSpicy(key);
+    if (Date.now() < lrcredBlockedUntil) return null;
+
+    const durationMs = Number(Player.getDuration?.());
+    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
+    try {
+      const isrc = await readIsrc(trackId);
+      let data = isrc ? await lrcredWordLyrics(isrc) : null;
+      if (!data && Date.now() >= lrcredBlockedUntil) {
+        const query = `${track.title} ${primaryArtist(track.artist)}`.trim();
+        const search = await lrcredFetch(`/search.json?q=${encodeURIComponent(query)}`, true);
+        const hits = search.status === 200 && Array.isArray(search.body?.hits) ? search.body.hits : [];
+        const candidates = hits
+          .filter((hit) => hit && typeof hit.isrc === "string" && hit.isrc.toUpperCase() !== isrc && matchesTrack(hit, track, durationSeconds))
+          .sort((left, right) => Math.abs((left.duration || 0) - durationSeconds) - Math.abs((right.duration || 0) - durationSeconds))
+          .slice(0, 2);
+        for (const hit of candidates) {
+          data = await lrcredWordLyrics(hit.isrc.toUpperCase());
+          if (data || Date.now() < lrcredBlockedUntil) break;
+        }
+      }
+      if (!data) {
+        console.info("[Popliyric] lrc.red has no word-synced lyrics for this track.");
+        rememberLrcred(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+        return null;
+      }
+      const entry = { trackId: key, savedAt: Date.now(), ttl: SPICY_CACHE_TTL_MS, data };
+      rememberLrcred(trackId, entry);
+      writeStoredSpicy(entry);
+      return data;
+    } catch (error) {
+      console.warn("[Popliyric] lrc.red request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
+      return null;
+    }
+  }
+
+  function fetchLrcredLyrics(trackId, track) {
+    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title) return Promise.resolve(null);
+    const cached = lrcredMemory.get(trackId);
+    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+    if (lrcredInFlight.has(trackId)) return lrcredInFlight.get(trackId);
+    const task = requestLrcredLyrics(trackId, track).catch(() => null).finally(() => lrcredInFlight.delete(trackId));
+    lrcredInFlight.set(trackId, task);
+    return task;
+  }
+
+  // Fallback chain: Spicy Lyrics (word) -> LRCLIB (word) -> lrc.red (word) ->
+  // Spotify (line) -> LRCLIB (line) -> Spotify (unsynchronized) -> LRCLIB
+  // (plain) -> track information. Spicy Lyrics, LRCLIB and Spotify are asked at
+  // once so a slow source does not delay the others; lrc.red only when the
+  // first two have no word timing. Failures stay invisible and are only logged.
+  async function fetchBestLyrics(uri) {
+    const trackId = /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri || "")?.[1];
+    const track = state.track && state.track.uri === uri ? { ...state.track } : null;
+    const spotifyTask = fetchLyrics(uri).catch(() => ({ lines: [], synced: false }));
+    const spicyTask = trackId ? fetchSpicyLyrics(trackId) : Promise.resolve(null);
+    const lrclibTask = trackId && track ? fetchLrclibLyrics(trackId, track) : Promise.resolve(null);
+    const fromLrclib = (result) => ({ lines: result.lines, synced: result.synced, wordSynced: result.wordSynced, credits: result.credits, source: "lrclib" });
+
+    const spicy = await spicyTask;
+    if (spicy?.lines?.length) {
+      return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
+    }
+    const lrclib = await lrclibTask;
+    if (lrclib?.wordSynced) return fromLrclib(lrclib);
+    const lrcred = trackId && track ? await fetchLrcredLyrics(trackId, track) : null;
+    if (lrcred?.wordSynced) {
+      return { lines: lrcred.lines, synced: true, wordSynced: true, credits: lrcred.credits, source: "lrcred" };
+    }
+    const spotify = await spotifyTask;
+    if (spotify.lines.length && spotify.synced) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+    if (lrclib?.synced) return fromLrclib(lrclib);
+    if (spotify.lines.length) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+    if (lrclib?.lines?.length) return fromLrclib(lrclib);
+    return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+  }
+
   function cancelWipeAnimation() {
     if (state.wipeFrame) {
       cancelAnimationFrame(state.wipeFrame);
       state.wipeFrame = 0;
     }
+    if (karaoke.frame) {
+      try { karaoke.frameWindow?.cancelAnimationFrame(karaoke.frame); } catch (_) {}
+      karaoke.frame = 0;
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Word-by-word karaoke. Each word is a span with a --w custom property that
+  // positions a soft-edged horizontal gradient. Per frame only the word being
+  // sung changes; earlier words are set to full once and later words stay grey.
+  // Frames run on the PiP window's own requestAnimationFrame so the effect keeps
+  // running while Spotify's main window is minimized.
+  // ---------------------------------------------------------------------------
+  const KARAOKE_FULL = "110%";
+  const KARAOKE_SEEK_MS = 1200;
+  const karaoke = { frame: 0, frameWindow: null, targets: [], dirty: true, lastPosition: null };
+
+  function isWordMode() {
+    return state.lyricsWordSynced && state.lyricsSynced && state.lyrics.length > 0 && Array.isArray(state.lyrics[0]?.words);
+  }
+
+  // Interpolated position: last value from Spotify plus local elapsed time.
+  // Small backward corrections are held to avoid words flickering back; a jump
+  // of more than KARAOKE_SEEK_MS counts as a seek and resets word progress.
+  function karaokePosition() {
+    const raw = state.positionMs + (state.isPlaying ? performance.now() - state.playbackAnchor : 0);
+    const last = karaoke.lastPosition;
+    let position = raw;
+    if (last !== null) {
+      const delta = raw - last;
+      if (Math.abs(delta) > KARAOKE_SEEK_MS) resetKaraokeTargets();
+      else if (state.isPlaying && delta < 0 && delta > -250) position = last;
+    }
+    karaoke.lastPosition = position;
+    return position;
+  }
+
+  function resetKaraokeTargets() {
+    for (const target of karaoke.targets) {
+      for (const span of target.spans) {
+        span.style.removeProperty("--w");
+        span.classList.remove("now");
+      }
+      target.cursor = -1;
+      target.done = -1;
+      target.singing = -1;
+    }
+  }
+
+  function collectKaraokeTargets() {
+    resetKaraokeTargets();
+    karaoke.targets = [];
+    karaoke.dirty = false;
+    const win = state.pipWindow;
+    const line = state.lyrics[state.activeIndex];
+    if (!win || win.closed || !line?.words) return;
+    const doc = win.document;
+    const add = (spans, words) => {
+      if (words?.length && spans.length === words.length) karaoke.targets.push({ spans: [...spans], words, cursor: -1, done: -1, singing: -1 });
+    };
+    const preview = doc.getElementById("small-primary");
+    if (preview?.classList.contains("word-mode")) add(preview.querySelectorAll(".word"), line.words);
+    const activeLine = doc.querySelector(`#lyrics-list .lyric-line[data-index="${state.activeIndex}"]`);
+    if (activeLine) {
+      add(activeLine.querySelectorAll(".lyric-lead .word"), line.words);
+      add(activeLine.querySelectorAll(".lyric-bg .word"), line.background);
+    }
+    resetKaraokeTargets();
+  }
+
+  // Share of the word that has been sung, following each syllable's own timing.
+  function wordProgress(word, position) {
+    if (position >= word.end) return 1;
+    if (position <= word.start) return 0;
+    const parts = word.parts?.length ? word.parts : [{ start: word.start, end: word.end, length: 1 }];
+    const total = parts.reduce((sum, part) => sum + part.length, 0) || 1;
+    let sung = 0;
+    for (const part of parts) {
+      if (position >= part.end) { sung += part.length; continue; }
+      if (position > part.start) sung += part.length * (position - part.start) / Math.max(1, part.end - part.start);
+      break;
+    }
+    return Math.min(1, sung / total);
+  }
+
+  function updateKaraokeTarget(target, position, reduceMotion) {
+    const { spans, words } = target;
+    let index = target.cursor;
+    if (index >= words.length || (index >= 0 && words[index].start > position)) {
+      // Moved backwards (seek): clear the line and recompute from the start.
+      for (const span of spans) {
+        span.style.removeProperty("--w");
+        span.classList.remove("now");
+      }
+      index = -1;
+      target.done = -1;
+      target.singing = -1;
+    }
+    while (index + 1 < words.length && words[index + 1].start <= position) index += 1;
+    for (let previous = target.done + 1; previous < index; previous += 1) spans[previous].style.setProperty("--w", KARAOKE_FULL);
+    target.done = Math.max(target.done, index - 1);
+    if (index >= 0) {
+      const progress = reduceMotion ? 1 : wordProgress(words[index], position);
+      spans[index].style.setProperty("--w", `${(progress * 120 - 10).toFixed(1)}%`);
+    }
+    target.cursor = index;
+    // The word being sung lifts slightly ("now") and settles once it ends.
+    const singing = index >= 0 && position < words[index].end ? index : -1;
+    if (target.singing !== singing) {
+      if (target.singing >= 0) spans[target.singing]?.classList.remove("now");
+      if (singing >= 0) spans[singing].classList.add("now");
+      target.singing = singing;
+    }
+  }
+
+  function applyWordWipe() {
+    const win = state.pipWindow;
+    if (!win || win.closed) return;
+    if (karaoke.dirty) collectKaraokeTargets();
+    const position = karaokePosition();
+    const reduceMotion = Boolean(win.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
+    for (const target of karaoke.targets) updateKaraokeTarget(target, position, reduceMotion);
+    scrollPillToWord(win.document);
+    if (state.isPlaying && !karaoke.frame) {
+      karaoke.frameWindow = win;
+      karaoke.frame = win.requestAnimationFrame(karaokeFrame);
+    }
+  }
+
+  // Word-mode version of the compact scroll fallback: a line too long to fit at
+  // 13 px follows the word being sung instead of the line's overall progress.
+  function scrollPillToWord(doc) {
+    if (!pillFit.overflow) return;
+    const preview = doc.getElementById("small-primary");
+    const target = karaoke.targets.find((candidate) => candidate.spans[0]?.parentElement === preview);
+    const span = target?.spans[Math.max(0, target.cursor)];
+    if (!preview || !span) return;
+    const bottom = span.offsetTop - preview.offsetTop + span.offsetHeight;
+    const offset = Math.max(0, Math.min(pillFit.scrollRange, bottom - pillFit.viewportHeight * 0.6));
+    preview.style.transform = `translateY(${(-offset).toFixed(1)}px)`;
+  }
+
+  function karaokeFrame() {
+    karaoke.frame = 0;
+    const win = state.pipWindow;
+    if (!win || win.closed || !isWordMode() || !state.isPlaying) return;
+    // Switch lines from the frame loop so a new line appears with its first word.
+    if (getCurrentIndex(karaokePosition()) !== state.activeIndex) {
+      renderLyricMode();
+      return;
+    }
+    applyWordWipe();
   }
 
   function cacheArtworkColor(url, color) {
@@ -261,7 +1377,14 @@
       if (positionMs >= start) active = index;
       else break;
     }
-    return active < 0 ? 0 : active;
+    active = active < 0 ? 0 : active;
+    // Word-synced lyrics: stay on the current line during small position
+    // corrections around a line boundary instead of flickering back.
+    const current = state.lyrics[state.activeIndex];
+    if (isWordMode() && current && active === state.activeIndex - 1 && positionMs > current.start - 300) {
+      return state.activeIndex;
+    }
+    return active;
   }
 
   function getLineEnd(index) {
@@ -284,6 +1407,10 @@
   function applyWipe() {
     const win = state.pipWindow;
     if (!win || win.closed) return;
+    if (isWordMode()) {
+      applyWordWipe();
+      return;
+    }
     const progress = currentWipeProgress();
     const preview = win.document.getElementById("small-primary");
     const activeLine = win.document.querySelector(".lyric-line.active");
@@ -568,11 +1695,6 @@
 
     const track = state.track;
     if (track) {
-      doc.getElementById("small-primary").textContent = hasLyrics
-        ? (state.lyricsSynced
-          ? state.lyrics[state.activeIndex]?.text || "Lyrics will appear here"
-          : state.lyrics[0]?.text || "Lyrics are not synchronized")
-        : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
       const secondary = doc.getElementById("small-secondary");
       secondary.textContent = hasLyrics || isLoading ? "" : [track.artist, track.album].filter(Boolean).join(" · ");
       secondary.hidden = hasLyrics || isLoading;
@@ -581,7 +1703,6 @@
       doc.getElementById("small-title").textContent = track.title || "Loading track…";
       doc.getElementById("fallback-album").textContent = track.album ? `From ${track.album}` : "";
     } else {
-      doc.getElementById("small-primary").textContent = "No track playing";
       doc.getElementById("small-title").textContent = "No track playing";
       doc.getElementById("small-secondary").textContent = "";
       doc.getElementById("small-secondary").hidden = true;
@@ -596,31 +1717,161 @@
       // Forget the rendered track so a later retry for the same URI rebuilds the lines.
       delete list.dataset.uri;
       state.activeIndex = -1;
+      renderPillText(doc, track, hasLyrics, isLoading, false);
       return;
     }
+    const wordMode = isWordMode();
     list.classList.toggle("unsynced", !state.lyricsSynced);
-    if (list.dataset.uri !== state.trackUri) {
-      list.dataset.uri = state.trackUri;
+    list.classList.toggle("word-mode", wordMode);
+    const listKey = `${state.trackUri}|${wordMode ? (state.lyricsEstimated ? "estimated" : "word") : "line"}`;
+    // The "≈" toggle only matters for lyrics that came with line timing only.
+    const estimateToggle = doc.getElementById("estimate-toggle");
+    if (estimateToggle) {
+      estimateToggle.hidden = !(state.lyricsSynced && state.lyricsBase && !state.lyricsBaseWordSynced);
+      estimateToggle.setAttribute("aria-pressed", String(state.estimateEnabled));
+      estimateToggle.title = state.estimateEnabled ? "Estimated word timing: on" : "Estimated word timing: off";
+    }
+    if (list.dataset.uri !== listKey) {
+      list.dataset.uri = listKey;
       list.parentElement.scrollTop = 0;
-      list.replaceChildren(...state.lyrics.map((line, index) => {
-        const element = doc.createElement("div");
-        element.className = "lyric-line";
-        element.dataset.index = String(index);
-        element.textContent = line.text;
-        return element;
-      }));
+      list.replaceChildren(...state.lyrics.map((line, index) => buildLyricLine(doc, line, index, wordMode)));
+      // Credits follow the source (Spicy Lyrics, LRCLIB, lrc.red), also for line-synced
+      // results, and note when the word timing is estimated.
+      const credits = buildCredits(doc, state.lyricsCredits, state.lyricsEstimated);
+      if (credits) list.append(credits);
       state.activeIndex = -1;
+      karaoke.dirty = true;
+      karaoke.lastPosition = null;
     }
 
-    const active = state.lyricsSynced ? getCurrentIndex(state.positionMs) : -1;
+    const active = state.lyricsSynced ? getCurrentIndex(wordMode ? karaokePosition() : state.positionMs) : -1;
     if (active !== state.activeIndex) {
       state.activeIndex = active;
       list.querySelectorAll(".lyric-line").forEach((line, index) => {
         line.classList.toggle("active", index === active);
       });
+      karaoke.dirty = true;
       if (active >= 0 && state.expanded) scrollActiveLine(true);
     }
+    renderPillText(doc, track, hasLyrics, isLoading, wordMode);
     applyWipe();
+  }
+
+  // Compact view text: the active line (as word spans when word-synced), a
+  // loading notice, or the track title for the track-information view.
+  function renderPillText(doc, track, hasLyrics, isLoading, wordMode) {
+    const preview = doc.getElementById("small-primary");
+    const line = state.lyricsSynced ? state.lyrics[state.activeIndex] : null;
+    const useWords = Boolean(track && hasLyrics && wordMode && line?.words);
+    preview.classList.toggle("word-mode", useWords);
+    preview.classList.toggle("opposite", useWords && line.opposite);
+    if (useWords) {
+      const key = `${state.trackUri}|${state.activeIndex}`;
+      if (preview.dataset.lineKey !== key) {
+        preview.dataset.lineKey = key;
+        buildWordSpans(doc, preview, line.words);
+        karaoke.dirty = true;
+        // Line changes in word mode come from the animation loop; fit right away.
+        fitPillText();
+      }
+      return;
+    }
+    delete preview.dataset.lineKey;
+    preview.textContent = !track
+      ? "No track playing"
+      : hasLyrics
+        ? (state.lyricsSynced
+          ? line?.text || "Lyrics will appear here"
+          : state.lyrics[0]?.text || "Lyrics are not synchronized")
+        : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
+  }
+
+  // Word spans are inline-block (so the word being sung can move); spaces stay
+  // outside the spans as text so lines still wrap between words.
+  function buildWordSpans(doc, container, words) {
+    const nodes = [];
+    for (const word of words) {
+      const span = doc.createElement("span");
+      span.className = "word";
+      span.textContent = word.text.trimEnd();
+      nodes.push(span);
+      const space = word.text.slice(word.text.trimEnd().length);
+      if (space) nodes.push(doc.createTextNode(space));
+    }
+    container.replaceChildren(...nodes);
+  }
+
+  // Attribution (required by the Spicy Lyrics terms; LRCLIB is credited too):
+  // always the last item of the
+  // lyrics list. Names only (no avatars); empty rows are not rendered.
+  function buildCredits(doc, credits, estimated = false) {
+    if (!credits && !estimated) return null;
+    credits = credits || {};
+    const rows = [];
+    const addRow = (label, value) => {
+      const row = doc.createElement("div");
+      row.className = "credit-row";
+      row.append(label, value);
+      rows.push(row);
+    };
+    if (credits.writers?.length) addRow("Written by: ", credits.writers.join(", "));
+    if (credits.maker) addRow("Made by: ", creditName(doc, credits.maker));
+    if (credits.uploader) addRow("Uploaded by: ", creditName(doc, credits.uploader));
+    if (credits.provider) {
+      addRow(credits.providerLabel || "Provider: ", credits.providerUrl ? creditName(doc, { username: credits.provider, url: credits.providerUrl }) : credits.provider);
+    }
+    if (estimated) addRow("Word timing: ", "estimated from line timing");
+    if (!rows.length) return null;
+    const box = doc.createElement("div");
+    box.className = "lyric-credits";
+    box.append(...rows);
+    return box;
+  }
+
+  function creditName(doc, person) {
+    if (!person.url) return person.username;
+    const link = doc.createElement("a");
+    link.href = person.url;
+    link.textContent = person.username;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.addEventListener("click", (event) => {
+      event.preventDefault();
+      openExternalLink(person.url);
+    });
+    return link;
+  }
+
+  // Opened from Spotify's main window, which hands new windows to the system
+  // browser; a popup from the PiP document could stay inside Spotify.
+  function openExternalLink(url) {
+    try {
+      window.open(url, "_blank", "noopener,noreferrer");
+    } catch (error) {
+      console.warn("[Popliyric] Could not open link:", error?.message || error);
+    }
+  }
+
+  function buildLyricLine(doc, line, index, wordMode) {
+    const element = doc.createElement("div");
+    element.className = "lyric-line";
+    element.dataset.index = String(index);
+    if (!wordMode || !line.words) {
+      element.textContent = line.text;
+      return element;
+    }
+    element.classList.toggle("opposite", line.opposite);
+    const lead = doc.createElement("span");
+    lead.className = "lyric-lead";
+    buildWordSpans(doc, lead, line.words);
+    element.append(lead);
+    if (line.background?.length) {
+      const background = doc.createElement("span");
+      background.className = "lyric-bg";
+      buildWordSpans(doc, background, line.background);
+      element.append(background);
+    }
+    return element;
   }
 
   // Centres the active line inside the lyrics panel only. scrollIntoView() could
@@ -764,13 +2015,14 @@
     renderAll();
     console.info("[Popliyric] Requesting track lyrics.");
 
-    fetchLyrics(uri).then((result) => {
+    fetchBestLyrics(uri).then((result) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
       state.lyricsRequestInFlight = false;
-      state.lyrics = result.lines;
       state.lyricsSynced = result.synced;
+      useLyrics(result.lines, result.synced, result.wordSynced);
+      state.lyricsCredits = result.credits || null;
       state.lyricsStatus = result.lines.length ? "available" : "missing";
-      console.info("[Popliyric] Lyrics response received:", { lineCount: result.lines.length, synchronized: result.synced });
+      console.info("[Popliyric] Lyrics response received:", { source: result.source, lineCount: result.lines.length, synchronized: result.synced, wordSynced: Boolean(result.wordSynced), estimatedWordTiming: state.lyricsEstimated });
       renderAll();
     }).catch((error) => {
       if (requestVersion !== state.requestVersion || uri !== state.trackUri) return;
@@ -1008,6 +2260,15 @@
           .lyric-viewport { width: 100%; max-height: 54px; overflow: hidden; }
           .lyric-preview { width: 100%; font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
+          /* Word-by-word karaoke: --w moves a gradient with a soft 20% edge across
+             each word (-10% = not sung yet, 110% = fully sung). */
+          .lyric-preview.word-mode { background: none; }
+          .lyric-preview.word-mode.opposite { opacity: .85; }
+          /* Words are inline-block so the one being sung can lift ("now"); it eases
+             back down once the word ends. */
+          .word { display: inline-block; transform-origin: 50% 85%; transition: transform .2s cubic-bezier(.3, 1.6, .5, 1); }
+          .lyric-preview.word-mode .word.now, #lyrics-list.word-mode .lyric-line.active .word.now { transform: translateY(-2px) scale(1.07); }
+          .lyric-preview.word-mode .word, #lyrics-list.word-mode .lyric-line.active .word { background-image: linear-gradient(90deg, #fff calc(var(--w, -10%) - 10%), #ffffff73 calc(var(--w, -10%) + 10%)); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .fallback-copy { display: none; width: 100%; min-width: 0; }
           #island[data-mode="track-info"] .fallback-copy { display: block; }
           #island[data-mode="track-info"] .lyric-viewport { display: none; }
@@ -1047,8 +2308,10 @@
           .next-chip svg { flex: none; width: 14px; height: 14px; fill: none; stroke: #fff; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 
           .lyrics-card { position: relative; flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 10px 14px; border-radius: 22px; }
-          .lyrics-head { position: absolute; z-index: 2; top: 6px; right: 6px; }
+          .lyrics-head { position: absolute; z-index: 2; top: 6px; right: 6px; display: flex; gap: 2px; }
           .lyrics-head .island-button { width: 30px; height: 30px; }
+          .estimate-toggle { font-size: 16px; font-weight: 700; line-height: 1; color: #ffffff80; }
+          .estimate-toggle[aria-pressed="true"] { color: #6fdcff; }
           .lyrics-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; cursor: auto; user-select: text; scrollbar-width: none; -webkit-mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); }
           .lyrics-scroll::-webkit-scrollbar { display: none; }
           #lyrics-list { display: flex; flex-direction: column; gap: 7px; padding: 64px 22px 64px 0; }
@@ -1057,6 +2320,15 @@
           .lyric-line.active { font-size: 15px; font-weight: 700; line-height: 1.3; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-line.active.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .lyric-line.active::before { content: ""; position: absolute; left: 0; top: 1px; bottom: 1px; width: 3px; border-radius: 2px; background: #6fdcff; }
+          #lyrics-list.word-mode .lyric-line.active { background: none; color: #fff; -webkit-text-fill-color: currentColor; }
+          .lyric-lead { display: block; }
+          .lyric-bg { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 500; line-height: 1.3; opacity: .7; }
+          .lyric-line.opposite { padding-left: 0; padding-right: 12px; text-align: right; opacity: .85; }
+          .lyric-line.opposite.active { opacity: 1; }
+          .lyric-line.opposite.active::before { left: auto; right: 0; }
+          .lyric-credits { margin-top: 16px; padding-left: 12px; color: #ffffff8c; font-size: 10.5px; line-height: 1.5; overflow-wrap: break-word; }
+          .lyric-credits a { color: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+          .lyric-credits a:hover { color: #fff; }
           .state-message { flex: 1; display: flex; align-items: center; justify-content: center; color: #d3e0e6; font-size: 13px; text-align: center; }
           .track-fallback { flex: 1; min-height: 0; display: flex; flex-direction: column; justify-content: center; gap: 6px; }
           .fallback-label { color: #bfeaff; font-size: 10px; font-weight: 700; letter-spacing: .08em; }
@@ -1088,7 +2360,7 @@
           @media (max-width: 420px) { #island.expanded .left-col { display: none; } }
           @media (max-height: 300px) { #island.expanded .row-top { display: none; } #island.expanded .expanded-view { padding: 6px; justify-content: center; } #island.expanded .now-bar { height: auto; gap: 6px; padding: 6px 12px; } #island.expanded .bar-collapse { display: inline-flex; } }
           @media (max-height: 130px) { #island.expanded .progress-row { display: none; } }
-          @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } .vinyl { animation: none !important; } }
+          @media (prefers-reduced-motion: reduce) { *, *::before, *::after { scroll-behavior: auto !important; animation-duration: .01ms !important; transition-duration: .01ms !important; } .vinyl { animation: none !important; } .word.now { transform: none !important; } }
         </style>
       </head>
       <body>
@@ -1110,7 +2382,7 @@
                 <div id="next-chip" class="next-chip glass" hidden><span class="next-tag">NEXT</span><span id="next-name" class="next-name"></span><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M6 3.25L10.75 8 6 12.75" /></svg></div>
               </div>
               <section class="lyrics-card glass" aria-label="Lyrics">
-                <div class="lyrics-head">${COLLAPSE_BUTTON("")}</div>
+                <div class="lyrics-head"><button type="button" id="estimate-toggle" class="island-button estimate-toggle" data-action="estimate" aria-pressed="true" aria-label="Estimated word timing" title="Estimated word timing: on" hidden>≈</button>${COLLAPSE_BUTTON("")}</div>
                 <div id="lyrics-loading" class="state-message">Loading lyrics…</div>
                 <div id="lyrics-panel" class="lyrics-scroll"><div id="lyrics-list"></div></div>
                 <div id="track-fallback" class="track-fallback" hidden><div class="fallback-label">NO LYRICS FOR THIS TRACK</div><div id="fallback-album"></div></div>
@@ -1193,6 +2465,7 @@
         if (action === "previous") Player.back();
         else if (action === "next") Player.next();
         else if (action === "toggle") Player.togglePlay();
+        else if (action === "estimate") setEstimateEnabled(!state.estimateEnabled);
       });
     });
     island.classList.toggle("expanded", state.expanded);
