@@ -450,9 +450,33 @@
     });
   }
 
+  // ---------------------------------------------------------------------------
+  // Duets: when a line starts while an earlier one still has time to run, both
+  // stay on screen, the earlier line on the left and the newer one on the right.
+  // ---------------------------------------------------------------------------
+  const DUET_MIN_OVERLAP_MS = 500;
+
+  // For each line (as the most recently started one), the pair to show from its
+  // start until the next line starts, or null for a single line. A line keeps its
+  // side for the whole duet; a third voice replaces the line that ends first.
+  function planDuets(lines) {
+    let pair = null;
+    return lines.map((line, index) => {
+      const cutsShort = (other) => {
+        const earlier = lines[other];
+        return Boolean(line?.words && earlier?.words && earlier.end - line.start >= DUET_MIN_OVERLAP_MS);
+      };
+      if (!pair) pair = index > 0 && cutsShort(index - 1) ? { left: index - 1, right: index } : null;
+      else if (!cutsShort(pair.left) && !cutsShort(pair.right)) pair = null;
+      else if (lines[pair.left].end <= lines[pair.right].end) pair = { left: index, right: pair.right };
+      else pair = { left: pair.left, right: index };
+      return pair;
+    });
+  }
+
   // Node (unit tests): expose the pure parsers and stop before touching the DOM.
   if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
-    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings };
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings, planDuets };
     return;
   }
 
@@ -1221,7 +1245,7 @@
   // ---------------------------------------------------------------------------
   const KARAOKE_FULL = "110%";
   const KARAOKE_SEEK_MS = 1200;
-  const karaoke = { frame: 0, frameWindow: null, targets: [], dirty: true, lastPosition: null };
+  const karaoke = { frame: 0, frameWindow: null, targets: [], duetParts: [], duetPlan: [], duetPlanFor: null, dirty: true, lastPosition: null };
 
   function isWordMode() {
     return state.lyricsWordSynced && state.lyricsSynced && state.lyrics.length > 0 && Array.isArray(state.lyrics[0]?.words);
@@ -1255,23 +1279,43 @@
     }
   }
 
+  // The pair of line indexes on screen while two lines overlap, otherwise null.
+  function currentDuet() {
+    if (!isWordMode() || state.activeIndex < 0) return null;
+    if (karaoke.duetPlanFor !== state.lyrics) {
+      karaoke.duetPlanFor = state.lyrics;
+      karaoke.duetPlan = planDuets(state.lyrics);
+    }
+    return karaoke.duetPlan[state.activeIndex] || null;
+  }
+
   function collectKaraokeTargets() {
     resetKaraokeTargets();
     karaoke.targets = [];
+    karaoke.duetParts = [];
     karaoke.dirty = false;
     const win = state.pipWindow;
-    const line = state.lyrics[state.activeIndex];
-    if (!win || win.closed || !line?.words) return;
+    if (!win || win.closed || !state.lyrics[state.activeIndex]?.words) return;
     const doc = win.document;
+    const duet = currentDuet();
     const add = (spans, words) => {
       if (words?.length && spans.length === words.length) karaoke.targets.push({ spans: [...spans], words, cursor: -1, done: -1, singing: -1 });
     };
     const preview = doc.getElementById("small-primary");
-    if (preview?.classList.contains("word-mode")) add(preview.querySelectorAll(".word"), line.words);
-    const activeLine = doc.querySelector(`#lyrics-list .lyric-line[data-index="${state.activeIndex}"]`);
-    if (activeLine) {
-      add(activeLine.querySelectorAll(".lyric-lead .word"), line.words);
-      add(activeLine.querySelectorAll(".lyric-bg .word"), line.background);
+    for (const index of duet ? [duet.left, duet.right] : [state.activeIndex]) {
+      const line = state.lyrics[index];
+      const pillText = duet ? preview?.querySelector(`.duet-text[data-index="${index}"]`) : preview;
+      if (pillText && preview.classList.contains("word-mode")) add(pillText.querySelectorAll(".word"), line.words);
+      const listLine = doc.querySelector(`#lyrics-list .lyric-line[data-index="${index}"]`);
+      if (listLine) {
+        add(listLine.querySelectorAll(".lyric-lead .word"), line.words);
+        add(listLine.querySelectorAll(".lyric-bg .word"), line.background);
+      }
+      // The voice that finishes first dims while the other one carries on.
+      const other = duet && state.lyrics[index === duet.left ? duet.right : duet.left];
+      if (other && line.end < other.end) {
+        for (const element of [pillText?.parentElement, listLine]) if (element) karaoke.duetParts.push({ element, end: line.end });
+      }
     }
     resetKaraokeTargets();
   }
@@ -1328,6 +1372,7 @@
     const position = karaokePosition();
     const reduceMotion = Boolean(win.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
     for (const target of karaoke.targets) updateKaraokeTarget(target, position, reduceMotion);
+    for (const part of karaoke.duetParts) part.element.classList.toggle("done", position >= part.end);
     scrollPillToWord(win.document);
     if (state.isPlaying && !karaoke.frame) {
       karaoke.frameWindow = win;
@@ -1338,14 +1383,22 @@
   // Word-mode version of the compact scroll fallback: a line too long to fit at
   // 13 px follows the word being sung instead of the line's overall progress.
   function scrollPillToWord(doc) {
-    if (!pillFit.overflow) return;
-    const preview = doc.getElementById("small-primary");
-    const target = karaoke.targets.find((candidate) => candidate.spans[0]?.parentElement === preview);
-    const span = target?.spans[Math.max(0, target.cursor)];
-    if (!preview || !span) return;
-    const bottom = span.offsetTop - preview.offsetTop + span.offsetHeight;
-    const offset = Math.max(0, Math.min(pillFit.scrollRange, bottom - pillFit.viewportHeight * 0.6));
-    preview.style.transform = `translateY(${(-offset).toFixed(1)}px)`;
+    const follow = (text, place) => {
+      const target = karaoke.targets.find((candidate) => candidate.spans[0]?.parentElement === text);
+      const span = target?.spans[Math.max(0, target.cursor)];
+      if (!text || !span) return;
+      // Measured from the text's own top, so the current scroll offset cancels out,
+      // and rounded to whole rows, so the lift of the word being sung does not count.
+      const rowHeight = parseFloat(text.style.fontSize) * PILL_LINE_HEIGHT;
+      const row = Math.max(1, Math.round((span.getBoundingClientRect().bottom - text.getBoundingClientRect().top) / rowHeight));
+      text.style.transform = `translateY(${(-place(row, rowHeight)).toFixed(1)}px)`;
+    };
+    const clamp = (offset, range) => Math.max(0, Math.min(range, offset));
+    if (pillFit.overflow) {
+      follow(doc.getElementById("small-primary"), (row, rowHeight) => clamp(row * rowHeight - pillFit.viewportHeight * 0.6, pillFit.scrollRange));
+    }
+    // A duet voice shows two whole rows: the one being sung and the next.
+    for (const part of pillFit.duet) follow(part.text, (row, rowHeight) => clamp((row - 1) * rowHeight, part.scrollRange));
   }
 
   function karaokeFrame() {
@@ -1441,7 +1494,25 @@
   const PILL_FONT_SIZES = [16, 15, 14, 13];
   const PILL_TEXT_MAX_HEIGHT = 54;
   const PILL_TITLE_MAX_HEIGHT = 42;
-  const pillFit = { key: "", overflow: false, scrollRange: 0, viewportHeight: 0 };
+  const PILL_LINE_HEIGHT = 1.25; // same as .lyric-preview
+  const DUET_FONT_SIZES = [14, 13];
+  const pillFit = { key: "", overflow: false, scrollRange: 0, viewportHeight: 0, duet: [] };
+
+  // Both voices share one size and get up to two lines each; a voice that still
+  // does not fit scrolls on its own, following its own words.
+  function fitDuetText(preview) {
+    const texts = [...preview.querySelectorAll(".duet-text")];
+    preview.style.fontSize = "";
+    for (const size of DUET_FONT_SIZES) {
+      for (const text of texts) text.style.fontSize = `${size}px`;
+      if (texts.every((text) => text.scrollHeight <= text.parentElement.clientHeight + 1)) return;
+    }
+    const twoRows = 2 * PILL_LINE_HEIGHT * DUET_FONT_SIZES[DUET_FONT_SIZES.length - 1];
+    pillFit.duet = texts
+      .map((text) => ({ text, scrollRange: text.scrollHeight - twoRows }))
+      .filter((part) => part.scrollRange > 1);
+    for (const part of pillFit.duet) part.text.parentElement.style.maxHeight = `${twoRows}px`;
+  }
 
   // Returns true when the text still overflows at the smallest size.
   function fitFontSize(element, maxHeight) {
@@ -1471,6 +1542,12 @@
       return;
     }
     preview.style.transform = "";
+    pillFit.overflow = false;
+    pillFit.duet = [];
+    if (preview.classList.contains("duet")) {
+      fitDuetText(preview);
+      return;
+    }
     pillFit.overflow = fitFontSize(preview, PILL_TEXT_MAX_HEIGHT);
     pillFit.viewportHeight = preview.parentElement.clientHeight;
     pillFit.scrollRange = Math.max(0, preview.scrollHeight - pillFit.viewportHeight);
@@ -1747,8 +1824,12 @@
     const active = state.lyricsSynced ? getCurrentIndex(wordMode ? karaokePosition() : state.positionMs) : -1;
     if (active !== state.activeIndex) {
       state.activeIndex = active;
+      const duet = currentDuet();
       list.querySelectorAll(".lyric-line").forEach((line, index) => {
-        line.classList.toggle("active", index === active);
+        line.classList.toggle("active", duet ? index === duet.left || index === duet.right : index === active);
+        line.classList.toggle("duet-left", index === duet?.left);
+        line.classList.toggle("duet-right", index === duet?.right);
+        line.classList.remove("done");
       });
       karaoke.dirty = true;
       if (active >= 0 && state.expanded) scrollActiveLine(true);
@@ -1763,13 +1844,16 @@
     const preview = doc.getElementById("small-primary");
     const line = state.lyricsSynced ? state.lyrics[state.activeIndex] : null;
     const useWords = Boolean(track && hasLyrics && wordMode && line?.words);
+    const duet = useWords ? currentDuet() : null;
     preview.classList.toggle("word-mode", useWords);
-    preview.classList.toggle("opposite", useWords && line.opposite);
+    preview.classList.toggle("duet", Boolean(duet));
+    preview.classList.toggle("opposite", useWords && !duet && line.opposite);
     if (useWords) {
       const key = `${state.trackUri}|${state.activeIndex}`;
       if (preview.dataset.lineKey !== key) {
         preview.dataset.lineKey = key;
-        buildWordSpans(doc, preview, line.words);
+        if (duet) buildDuetText(doc, preview, duet);
+        else buildWordSpans(doc, preview, line.words);
         karaoke.dirty = true;
         // Line changes in word mode come from the animation loop; fit right away.
         fitPillText();
@@ -1784,6 +1868,20 @@
           ? line?.text || "Lyrics will appear here"
           : state.lyrics[0]?.text || "Lyrics are not synchronized")
         : (isLoading ? "Loading lyrics…" : track.title || "Loading track…");
+  }
+
+  // Compact duet: the earlier line above, aligned left; the newer one below, aligned right.
+  function buildDuetText(doc, preview, duet) {
+    preview.replaceChildren(...[["left", duet.left], ["right", duet.right]].map(([side, index]) => {
+      const part = doc.createElement("div");
+      part.className = `duet-part ${side}`;
+      const text = doc.createElement("div");
+      text.className = "duet-text";
+      text.dataset.index = String(index);
+      buildWordSpans(doc, text, state.lyrics[index].words);
+      part.append(text);
+      return part;
+    }));
   }
 
   // Word spans are inline-block (so the word being sung can move); spaces stay
@@ -2258,6 +2356,13 @@
           /* Auto-fit: the lyric shrinks from 16px to 13px (2 lines, then 3) to fit the
              54px viewport; text that still does not fit scrolls with the wipe. */
           .lyric-viewport { width: 100%; max-height: 54px; overflow: hidden; }
+          /* Two voices at once: earlier line above on the left, newer line below on the right. */
+          .lyric-viewport:has(> .duet) { max-height: 78px; }
+          .lyric-preview.duet { display: grid; gap: 4px; }
+          .duet-part { max-height: 37px; overflow: hidden; text-align: left; transition: opacity .3s; }
+          .duet-part.right { text-align: right; }
+          .duet-text { transition: transform .25s ease; }
+          .duet-part.done, #lyrics-list .lyric-line.done { opacity: .45; }
           .lyric-preview { width: 100%; font-size: 16px; font-weight: 600; line-height: 1.25; letter-spacing: -.1px; white-space: normal; overflow-wrap: break-word; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-preview.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           /* Word-by-word karaoke: --w moves a gradient with a soft 20% edge across
@@ -2314,13 +2419,20 @@
           .estimate-toggle[aria-pressed="true"] { color: #6fdcff; }
           .lyrics-scroll { position: relative; flex: 1; min-height: 0; overflow-y: auto; cursor: auto; user-select: text; scrollbar-width: none; -webkit-mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); mask-image: linear-gradient(transparent, #000 18%, #000 82%, transparent); }
           .lyrics-scroll::-webkit-scrollbar { display: none; }
-          #lyrics-list { display: flex; flex-direction: column; gap: 7px; padding: 64px 22px 64px 0; }
+          /* Two columns so the voices of a duet can share a row; everything else spans both. */
+          #lyrics-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); grid-auto-flow: row dense; align-items: start; gap: 7px 10px; padding: 64px 22px 64px 0; }
+          #lyrics-list > * { grid-column: 1 / -1; }
           .lyric-line { position: relative; flex: none; padding-left: 12px; color: #cfdde4; font-size: 13px; line-height: 1.35; overflow-wrap: break-word; }
           #lyrics-list.unsynced .lyric-line { color: #eef4f7; }
           .lyric-line.active { font-size: 15px; font-weight: 700; line-height: 1.3; background-image: linear-gradient(to bottom, #fff 0%, #fff var(--lyric-progress, 0%), #cbd8de var(--lyric-progress, 0%), #cbd8de 100%); background-clip: text; -webkit-background-clip: text; color: transparent; -webkit-text-fill-color: transparent; }
           .lyric-line.active.static-highlight { color: #fff; background: none; -webkit-text-fill-color: currentColor; }
           .lyric-line.active::before { content: ""; position: absolute; left: 0; top: 1px; bottom: 1px; width: 3px; border-radius: 2px; background: #6fdcff; }
           #lyrics-list.word-mode .lyric-line.active { background: none; color: #fff; -webkit-text-fill-color: currentColor; }
+          #lyrics-list .lyric-line.duet-left, #lyrics-list .lyric-line.duet-right { font-size: 13px; transition: opacity .3s; }
+          #lyrics-list .lyric-line.duet-left { grid-column: 1; padding: 0 0 0 10px; text-align: left; }
+          #lyrics-list .lyric-line.duet-right { grid-column: 2; padding: 0 10px 0 0; text-align: right; }
+          #lyrics-list .lyric-line.duet-left::before { left: 0; right: auto; }
+          #lyrics-list .lyric-line.duet-right::before { left: auto; right: 0; }
           .lyric-lead { display: block; }
           .lyric-bg { display: block; margin-top: 2px; font-size: 11.5px; font-weight: 500; line-height: 1.3; opacity: .7; }
           .lyric-line.opposite { padding-left: 0; padding-right: 12px; text-align: right; opacity: .85; }
@@ -2505,6 +2617,7 @@
       state.artworkUrl = "";
       pillFit.key = "";
       pillFit.overflow = false;
+      pillFit.duet = [];
       buildPipDocument(pipWindow.document);
       updateFromPlayer();
       if (!state.refreshTimer) state.refreshTimer = window.setInterval(updateFromPlayer, REFRESH_MS);
