@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Lyrics from LRCLIB and lrc.red are compared with Spotify's lyrics before they are used. Entries with other words (another song or version) or with timing that does not fit are rejected, and the next entry or source is tried. Lyrics that are early or late by a steady amount are shifted into place.
+- Lastwave Lyrics (clashgram.org) as a further source of word timing after LRCLIB and lrc.red, checked the same way and credited at the end of the lyrics list.
+- Line-timed lyrics from lrc.red as a fallback after Spotify's line-timed lyrics.
+- The console shows the result of each check (source, text score, and timing difference, without lyrics).
+- Unit tests for version matching, lyric checks, source order, rate limits, and the cache, with invented lyrics.
+
+### Changed
+
+- Titles must be equal and name the same version. "Live", "Remix", "Sped Up", or "Take 1" no longer match the original, and a short title no longer matches a longer one that contains it. LRCLIB's direct answer is checked as well.
+- The track's own duration is used for lookups instead of the player's, which could already belong to the next track.
+- Word timing counts only when at least 80% of the lines have it.
+- Requests to lrc.red identify Popliyric with an `X-Client-ID` header, as lrc.red asks.
+- Community lyrics cached by earlier versions are no longer used. Lyrics that could not be checked are kept for one day instead of 30.
+
 ## [2.2.0] - 2026-12-24
 
 Overlapping singers and an album artwork background. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.

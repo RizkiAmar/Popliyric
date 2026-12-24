@@ -69,18 +69,32 @@ Popliyric tries these sources in order and moves on silently when one has nothin
 1. **[Spicy Lyrics](https://spicylyrics.org/) API v1**: word-timed lyrics.
 2. **[LRCLIB](https://lrclib.net/)**: community lyrics with word timing (Lyricsfile), when available.
 3. **[lrc.red](https://lrc.red/)**: word-timed lyrics, looked up by the recording's ISRC when Spotify provides it, otherwise by title and artist.
-4. **Spotify's lyrics** (Color Lyrics): line-timed lyrics.
-5. **LRCLIB**: line-timed lyrics (LRC).
-6. **Spotify's lyrics**: unsynchronized lyrics, then LRCLIB plain lyrics.
-7. **Track information**: title and artist when no source has lyrics.
+4. **[Lastwave Lyrics](https://clashgram.org/)**: word-timed lyrics, looked up by Spotify track ID, then by title, artist, and duration.
+5. **Spotify's lyrics** (Color Lyrics): line-timed lyrics.
+6. **lrc.red**, then **LRCLIB**: line-timed lyrics.
+7. **Spotify's lyrics**: unsynchronized lyrics, then LRCLIB plain lyrics.
+8. **Track information**: title and artist when no source has lyrics.
 
-Spicy Lyrics, LRCLIB, and Spotify are asked at the same time, so a slow source does not hold up the others. lrc.red is asked only when Spicy Lyrics and LRCLIB have no word timing for the track. LRCLIB and lrc.red's title search match by title, artist, and duration, so on rare occasions they can pick a different version of a song; community entries vary in timing quality.
+Spicy Lyrics, LRCLIB, and Spotify are asked at the same time, so a slow source does not hold up the others. lrc.red, and after it Lastwave Lyrics, are asked only when the sources before them have no usable word timing for the track. Word timing counts only when at least 80% of the lines have it.
 
-Responses are cached on your computer per track (in memory and IndexedDB): word-timed lyrics for up to 30 days, LRCLIB line or plain lyrics for a day, and "no lyrics" for 10 minutes. Popliyric does not offer any way to export, download, or copy lyrics.
+### Checking lyrics
+
+Community entries sometimes hold another version of a song, or timing made for another release. Lyrics from LRCLIB, lrc.red, and Lastwave Lyrics are therefore compared with Spotify's own lyrics for the track before they are used:
+
+- Title, artist, duration (within 2 seconds), and version (live, remix, acoustic, sped up, take 1, and so on) must match.
+- At least 85% of the words must agree, in order. From 60% the timing decides; below that the lyrics are rejected.
+- Lines must start within about a second of Spotify's. If the words match and everything is early or late by the same amount (up to 10 seconds), Popliyric shifts the lyrics. If the gap changes during the song, they are rejected.
+- When Spotify has no lyrics, or writes them in another script, lyrics are used only if title, artist, version, and duration are all known and match.
+
+After a rejection Popliyric tries another entry from the same source, then the next source. The check cannot notice mistakes in Spotify's own lyrics. Spicy Lyrics is looked up by Spotify track ID and is not checked.
+
+To see the decisions, open the console in Spotify's DevTools (`spicetify enable-devtools`) and filter by `Lyric check`. Each line shows the source, the result, the text score, and the timing difference, never the lyrics.
+
+Responses are cached on your computer per track (in memory and IndexedDB): word-timed lyrics that passed the check (and those from Spicy Lyrics) for up to 30 days, other lyrics for a day, and "no lyrics" for 10 minutes. Popliyric does not offer any way to export, download, or copy lyrics.
 
 ### Attribution
 
-The last item in the expanded lyrics list credits the source. For Spicy Lyrics it lists the song writers, the community members who made and uploaded the lyrics (for community lyrics), and the provider reported by Spicy Lyrics. For LRCLIB it shows "Provider: LRCLIB" with a link to lrclib.net, and for lrc.red "Karaoke lyrics provided by lrc.red" with a link to lrc.red. Popliyric is not affiliated with Spicy Lyrics, LRCLIB, or lrc.red.
+The last item in the expanded lyrics list credits the source. For Spicy Lyrics it lists the song writers, the community members who made and uploaded the lyrics (for community lyrics), and the provider reported by Spicy Lyrics. For LRCLIB it shows "Provider: LRCLIB" with a link to lrclib.net, for lrc.red "Karaoke lyrics provided by lrc.red" with a link to lrc.red, and for Lastwave Lyrics "Provider: Lastwave Lyrics" with a link to clashgram.org. Requests to LRCLIB, lrc.red, and Lastwave Lyrics name Popliyric, its version, and this repository, as those services ask; they contain nothing about you. Popliyric is not affiliated with Spicy Lyrics, LRCLIB, lrc.red, or Lastwave Lyrics.
 
 ### Spicy Lyrics key (for maintainers and forks)
 
