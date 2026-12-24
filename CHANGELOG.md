@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.2.0] - 2026-12-24
+
+Overlapping singers and an album artwork background. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
 
 ### Added
 
@@ -11,7 +13,7 @@
 
 - The pill's background is now the album artwork, blurred and dimmed (very bright covers a little more), instead of a gradient of its colors. The gradient remains as the fallback when the artwork cannot be loaded. The blur is painted once per cover, not on every frame.
 
-## [2.1.0] - Unreleased
+## [2.1.0] - 2026-12-14
 
 Word-by-word lyrics. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
 
@@ -33,7 +35,7 @@ Word-by-word lyrics. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Wind
 
 - Lyric lines switch from the animation loop with a small tolerance at line boundaries, and seeks of more than about 1.2 seconds reset the word highlight.
 
-## [2.0.1] - Unreleased
+## [2.0.1] - 2026-12-12
 
 Compact player refinements. Lyric, track, and playback logic are unchanged.
 
