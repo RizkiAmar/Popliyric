@@ -370,32 +370,402 @@
   }
 
   // ---------------------------------------------------------------------------
-  // Track matching for title-based lookups (LRCLIB, lrc.red).
+  // Track matching for title-based lookups (LRCLIB, lrc.red, LastWave).
   // ---------------------------------------------------------------------------
+  const MAX_DURATION_DIFFERENCE_S = 2; // the tolerance LRCLIB itself uses
+
+  function foldText(value) {
+    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "");
+  }
+
+  function plainWords(value) {
+    return value.replace(/&/g, " and ").replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+  }
+
   // Lowercase, no accents, no "(feat. ...)"/"[...]" or " - Remastered" suffixes.
+  // What this drops is compared separately by versionTags().
   function normalizeTitle(value) {
-    return String(value || "").toLocaleLowerCase().normalize("NFKD").replace(/[̀-ͯ]/g, "")
-      .replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+-\s+.*$/, "")
-      .replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+    return plainWords(foldText(value).replace(/\s*[([][^)\]]*[)\]]\s*/g, " ").replace(/\s+[-–—]\s+.*$/, ""));
+  }
+
+  const FEATURING = /^\s*(?:feat|ft|featuring|with)\b/;
+  const VERSION_MARKERS = [
+    ["live", /\b(?:live|unplugged|concert|sessions?)\b/],
+    ["acoustic", /\bacoustic\b/],
+    ["remix", /\b(?:remix(?:ed)?|mixed|rework|bootleg|(?:club|dance|dub|extended|house|vip) mix)\b/],
+    ["extended", /\bextended\b/],
+    ["edit", /\bedit\b/],
+    ["sped up", /\b(?:sped|speed) ?up\b|\bnightcore\b/],
+    ["slowed", /\bslowed\b/],
+    ["demo", /\b(?:demo|rehearsal)\b/],
+    ["instrumental", /\binstrumental\b/],
+    ["karaoke", /\bkaraoke\b/],
+    ["a cappella", /\ba ?cappella\b/],
+    ["alternate", /\b(?:alternat(?:e|ive)|outtake)\b/],
+    ["reprise", /\breprise\b/],
+    ["re-recorded", /\bre ?recorded\b/]
+  ];
+  // Words before "version" that do not change the recording's words or timing.
+  const NEUTRAL_VERSION_WORDS = /\b(?:the|album|single|original|main|explicit|clean|deluxe|expanded|bonus|stereo|mono|remaster(?:ed)?|standard|\d{4})\b/g;
+
+  // Markers in brackets or after " - " that name a different recording, such as
+  // "live", "take 1" or "version taylors". A plain title such as "Live Forever"
+  // has none, and "Remastered" or "2015 Mix" do not count.
+  function versionTags(title) {
+    const text = foldText(title).replace(/['’]/g, "");
+    const parts = [...text.matchAll(/[([]([^)\]]*)[)\]]/g)].map((match) => match[1]);
+    const suffix = /\s[-–—]\s+(.*)$/.exec(text)?.[1];
+    if (suffix) parts.push(suffix.replace(/[([][^)\]]*[)\]]/g, " "));
+    const tags = new Set();
+    for (const part of parts) {
+      if (FEATURING.test(part)) continue;
+      const words = plainWords(part);
+      let known = false;
+      for (const [tag, pattern] of VERSION_MARKERS) {
+        if (pattern.test(words)) {
+          tags.add(tag);
+          known = true;
+        }
+      }
+      const take = /\btake (\d+)\b/.exec(words);
+      if (take) tags.add(`take ${Number(take[1])}`);
+      const named = /^(.*?)\bversion\b/.exec(words);
+      const name = named ? named[1].replace(NEUTRAL_VERSION_WORDS, " ").replace(/\s+/g, " ").trim() : "";
+      if (name && !known) tags.add(`version ${name}`);
+    }
+    return [...tags].sort();
   }
 
   function primaryArtist(artists) {
     return String(artists || "").split(/\s*(?:,|&|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)[0].trim();
   }
 
-  // A candidate matches when its title and artist match (allowing extra words
-  // such as "Remastered") and, when both durations are known, they differ by at
-  // most 2 seconds.
+  // Titles match when they are equal without their version suffixes and name the
+  // same version, or when they are equal with everything written out.
+  function sameTitle(left, right) {
+    const complete = (value) => plainWords(foldText(value).replace(/[([]\s*(?:feat|ft|featuring|with)\b[^)\]]*[)\]]/g, " "));
+    const full = complete(left);
+    if (full && full === complete(right)) return true;
+    const title = normalizeTitle(left);
+    return Boolean(title) && title === normalizeTitle(right) && versionTags(left).join("|") === versionTags(right).join("|");
+  }
+
+  // A candidate matches when title, version and artist match and, when both
+  // durations are known, they differ by at most 2 seconds.
   function matchesTrack(candidate, track, durationSeconds) {
     if (!candidate || !track) return false;
     const duration = Number(candidate.duration);
-    if (durationSeconds && Number.isFinite(duration) && duration > 0 && Math.abs(duration - durationSeconds) > 2) return false;
-    const title = normalizeTitle(track.title);
-    const candidateTitle = normalizeTitle(candidate.title);
-    if (!title || !candidateTitle || !(candidateTitle === title || candidateTitle.includes(title) || title.includes(candidateTitle))) return false;
+    if (durationSeconds && Number.isFinite(duration) && duration > 0 && Math.abs(duration - durationSeconds) > MAX_DURATION_DIFFERENCE_S) return false;
+    if (!sameTitle(candidate.title, track.title)) return false;
     const artist = normalizeTitle(primaryArtist(track.artist));
     const candidateArtist = normalizeTitle(candidate.artist);
-    return !artist || !candidateArtist || candidateArtist.includes(artist) || artist.includes(candidateArtist);
+    const contains = (whole, part) => ` ${whole} `.includes(` ${part} `);
+    return !artist || !candidateArtist || contains(candidateArtist, artist) || contains(artist, candidateArtist);
+  }
+
+  // The same, but nothing may be missing. Used when the lyrics themselves cannot
+  // be checked, so title, version, artist and duration are all there is.
+  function matchesTrackStrictly(candidate, track, durationSeconds) {
+    return Boolean(matchesTrack(candidate, track, durationSeconds) && durationSeconds && Number(candidate.duration) > 0 &&
+      normalizeTitle(candidate.artist) && normalizeTitle(primaryArtist(track.artist)));
+  }
+
+  // ---------------------------------------------------------------------------
+  // Lyric verification: compares a candidate from a community source with
+  // Spotify's lyrics for the playing track. Titles alone cannot tell that an
+  // entry named "Take 1" holds the words of the finished song, or that its
+  // timing belongs to another master.
+  // ---------------------------------------------------------------------------
+  // Share of words two lyrics have in common, in order. In the songs measured,
+  // two transcriptions of one recording shared 95-99%, another version 76%, and
+  // another song 12%.
+  const TEXT_MATCH = 0.85;
+  // Between the two limits the text alone does not decide: it is accepted only if
+  // the timing agrees as well. Below this limit the words are too different.
+  const TEXT_MISMATCH = 0.6;
+  // Spotify's lines are placed by hand or by machine and are often some tenths of
+  // a second off; more than a second is visibly out of sync.
+  const MAX_START_DIFFERENCE_MS = 1000;
+  // Difference between the start and the end of the song. A growing gap means
+  // another tempo or edit, which no fixed shift can repair.
+  const MAX_DRIFT_MS = 1500;
+  // Shifting: the gap must be steady (its spread and its drift), seen on enough
+  // lines in every part of the song, and small enough to be a longer intro and
+  // not another arrangement.
+  const MAX_SHIFT_VARIATION_MS = 700;
+  const MIN_SHIFT_LINES = 8;
+  const MAX_SHIFT_MS = 10_000;
+  const MIN_TIMED_LINES = 4; // fewer comparable lines say nothing about timing
+  const MIN_REFERENCE_WORDS = 20;
+  const MIN_REFERENCE_LINES = 4;
+  const MAX_SCRIPT_DIFFERENCE = 0.25; // share of letters, e.g. romaji against kanji
+  const MAX_COMPARED_WORDS = 1200; // keeps the comparison to a few megabytes
+  const SCRIPTS = [/\p{Script=Latin}/u, /\p{Script=Han}/u, /[\p{Script=Hiragana}\p{Script=Katakana}]/u, /\p{Script=Hangul}/u, /\p{Script=Cyrillic}/u];
+  // Scripts without spaces between words are compared letter by letter.
+  const LYRIC_WORD = /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}]|(?:(?![\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}])[\p{L}\p{M}\p{N}])+/gu;
+
+  function median(values) {
+    if (!values.length) return null;
+    const sorted = [...values].sort((left, right) => left - right);
+    const middle = sorted.length >> 1;
+    return sorted.length % 2 ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2;
+  }
+
+  // Splits lines into comparable words, each with its start time when known, and
+  // notes where every line begins. "[Chorus]" labels never count; ad-libs in
+  // round brackets can be left out because sources differ in listing them.
+  function tokenizeLyrics(lines, withoutAdLibs = false) {
+    const words = [];
+    const times = [];
+    const lineStarts = [];
+    for (const line of lines) {
+      const depth = { "[": 0, "(": 0 };
+      const clean = (text) => {
+        let kept = "";
+        for (const char of text) {
+          if (char === "[" || (char === "(" && withoutAdLibs)) depth[char] += 1;
+          else if (char === "]" && depth["["]) depth["["] -= 1;
+          else if (char === ")" && depth["("]) depth["("] -= 1;
+          else if (!depth["["] && !depth["("]) kept += char;
+        }
+        return foldText(kept).normalize("NFC").replace(/['’ʼ`]/g, "").match(LYRIC_WORD) || [];
+      };
+      const first = words.length;
+      const add = (text, start) => clean(text).forEach((word, index) => {
+        words.push(word);
+        times.push(index ? null : start);
+      });
+      if (line.words?.length) {
+        // Syllables without a space between them belong to one word.
+        let text = "";
+        let start = null;
+        line.words.forEach((word, index) => {
+          if (start === null) start = word.start;
+          text += word.text;
+          if (/\s$/.test(word.text) || index === line.words.length - 1) {
+            add(text, start);
+            text = "";
+            start = null;
+          }
+        });
+      } else {
+        add(line.text, line.start);
+      }
+      if (words.length > first) lineStarts.push({ first, count: words.length - first, start: line.start });
+      if (words.length >= MAX_COMPARED_WORDS) break;
+    }
+    return { words, times, lineStarts };
+  }
+
+  // Longest common subsequence: which candidate word stands for each reference word.
+  function alignWords(candidate, reference) {
+    const rows = candidate.length + 1;
+    const columns = reference.length + 1;
+    const table = new Uint16Array(rows * columns);
+    for (let row = rows - 2; row >= 0; row -= 1) {
+      for (let column = columns - 2; column >= 0; column -= 1) {
+        const at = row * columns + column;
+        table[at] = candidate[row] === reference[column] ? table[at + columns + 1] + 1 : Math.max(table[at + columns], table[at + 1]);
+      }
+    }
+    const matches = new Array(reference.length).fill(-1);
+    for (let row = 0, column = 0; row < candidate.length && column < reference.length;) {
+      const at = row * columns + column;
+      if (candidate[row] === reference[column]) {
+        matches[column] = row;
+        row += 1;
+        column += 1;
+      } else if (table[at + columns] >= table[at + 1]) row += 1;
+      else column += 1;
+    }
+    return { matches, score: table[0] / Math.max(candidate.length, reference.length, 1) };
+  }
+
+  function writesDifferently(left, right) {
+    const shares = (words) => {
+      const letters = [...words.join("")];
+      return SCRIPTS.map((script) => letters.filter((letter) => script.test(letter)).length / Math.max(1, letters.length));
+    };
+    const other = shares(right);
+    return shares(left).some((share, index) => Math.abs(share - other[index]) >= MAX_SCRIPT_DIFFERENCE);
+  }
+
+  // Compares candidate lines with Spotify's lyrics ({ lines, synced }, or null).
+  // verdict: "match", "mismatch" or "unknown". A match may carry shiftMs, the
+  // amount to add to every time. offsetMs is Spotify's start minus the
+  // candidate's; driftMs is how much that changes from start to end.
+  function compareLyrics(candidateLines, reference) {
+    const result = { verdict: "unknown", reason: "", textScore: null, offsetMs: null, driftMs: null, comparedLines: 0, shiftMs: 0 };
+    const finish = (verdict, reason) => Object.assign(result, { verdict, reason });
+    if (!reference?.lines?.length) return finish("unknown", "no Spotify lyrics");
+    let expected = tokenizeLyrics(reference.lines);
+    if (expected.words.length < MIN_REFERENCE_WORDS || reference.lines.length < MIN_REFERENCE_LINES) return finish("unknown", "Spotify lyrics too short");
+    let candidate = tokenizeLyrics(candidateLines);
+    if (!candidate.words.length) return finish("mismatch", "no words");
+    if (writesDifferently(candidate.words, expected.words)) return finish("unknown", "different writing system");
+
+    let aligned = alignWords(candidate.words, expected.words);
+    if (aligned.score < TEXT_MATCH) {
+      const shortCandidate = tokenizeLyrics(candidateLines, true);
+      const shortExpected = tokenizeLyrics(reference.lines, true);
+      if (shortExpected.words.length >= MIN_REFERENCE_WORDS && shortExpected.words.length + shortCandidate.words.length < expected.words.length + candidate.words.length) {
+        const shorter = alignWords(shortCandidate.words, shortExpected.words);
+        if (shorter.score > aligned.score) {
+          aligned = shorter;
+          candidate = shortCandidate;
+          expected = shortExpected;
+        }
+      }
+    }
+    result.textScore = aligned.score;
+    if (aligned.score < TEXT_MISMATCH) return finish("mismatch", "different words");
+
+    // Start-time differences of Spotify's lines whose first words are all found in
+    // a row. Lines may be split or joined differently in the candidate.
+    const gaps = [];
+    if (reference.synced) {
+      for (const line of expected.lineStarts) {
+        const needed = Math.min(3, line.count);
+        const at = aligned.matches[line.first];
+        if (needed < 2 || at < 0 || line.start === null || candidate.times[at] === null) continue;
+        let inRow = true;
+        for (let step = 1; step < needed; step += 1) inRow = inRow && aligned.matches[line.first + step] === at + step;
+        if (inRow) gaps.push({ at: line.start, gap: line.start - candidate.times[at] });
+      }
+    }
+    result.comparedLines = gaps.length;
+    if (gaps.length < MIN_TIMED_LINES) {
+      return aligned.score >= TEXT_MATCH ? finish("match", "words only") : finish("mismatch", "different words");
+    }
+
+    gaps.sort((left, right) => left.at - right.at);
+    const values = gaps.map((entry) => entry.gap);
+    const third = Math.max(1, Math.floor(values.length / 3));
+    const offset = median(values);
+    const drift = median(values.slice(-third)) - median(values.slice(0, third));
+    const spread = median(values.map((value) => Math.abs(value - offset)));
+    result.offsetMs = Math.round(offset);
+    result.driftMs = Math.round(drift);
+    if (Math.abs(drift) > MAX_DRIFT_MS) return finish("mismatch", "timing drifts apart");
+    if (Math.abs(offset) <= MAX_START_DIFFERENCE_MS) {
+      return spread <= MAX_START_DIFFERENCE_MS ? finish("match", "words and timing") : finish("mismatch", "irregular timing");
+    }
+    // Every third of Spotify's lyrics must contribute to a shift.
+    const from = expected.lineStarts[0].start;
+    const length = expected.lineStarts[expected.lineStarts.length - 1].start - from;
+    const covered = new Set(gaps.map((entry) => Math.min(2, Math.floor(((entry.at - from) / Math.max(1, length)) * 3))));
+    if (aligned.score >= TEXT_MATCH && gaps.length >= MIN_SHIFT_LINES && covered.size === 3 &&
+      spread <= MAX_SHIFT_VARIATION_MS && Math.abs(drift) <= MAX_SHIFT_VARIATION_MS && Math.abs(offset) <= MAX_SHIFT_MS) {
+      result.shiftMs = Math.round(offset);
+      return finish("match", "words, steady offset");
+    }
+    return finish("mismatch", "different timing");
+  }
+
+  function shiftLyrics(lines, shiftMs) {
+    if (!shiftMs) return lines;
+    const move = (value) => typeof value === "number" ? Math.max(0, value + shiftMs) : value;
+    const moveWord = (word) => ({ ...word, start: move(word.start), end: move(word.end), ...(word.parts && { parts: word.parts.map((part) => ({ ...part, start: move(part.start), end: move(part.end) })) }) });
+    return lines.map((line) => ({
+      ...line, start: move(line.start), end: move(line.end),
+      ...(line.words && { words: line.words.map(moveWord) }),
+      ...(line.background && { background: line.background.map(moveWord) })
+    }));
+  }
+
+  // Picks the best acceptable candidate from one source. Candidates look like
+  // { id, title, artist, duration, lines, synced, wordSynced, credits }. Word
+  // timing goes before line timing before plain text; within a level a direct
+  // match wins over a shifted one, and that over one that could not be checked.
+  function chooseVerified(candidates, reference, track, durationSeconds, onCheck = () => {}) {
+    const level = (candidate) => candidate.wordSynced ? 3 : candidate.synced ? 2 : 1;
+    const distance = (candidate) => durationSeconds && Number(candidate.duration) > 0 ? Math.abs(candidate.duration - durationSeconds) : MAX_DURATION_DIFFERENCE_S;
+    const sorted = [...candidates].sort((left, right) => level(right) - level(left) || distance(left) - distance(right));
+    let best = null;
+    for (const candidate of sorted) {
+      if (best && level(candidate) < best.level) break;
+      const check = compareLyrics(candidate.lines, reference);
+      const accepted = check.verdict === "match" || (check.verdict === "unknown" && matchesTrackStrictly(candidate, track, durationSeconds));
+      onCheck(candidate, check, accepted);
+      if (!accepted) continue;
+      const rank = check.verdict === "unknown" ? 1 : check.shiftMs ? 2 : 3;
+      if (!best || rank > best.rank) best = { candidate, check, rank, level: level(candidate) };
+      if (rank === 3) break;
+    }
+    if (!best) return null;
+    const { candidate, check } = best;
+    return {
+      lines: shiftLyrics(candidate.lines, check.shiftMs), synced: candidate.synced, wordSynced: candidate.wordSynced,
+      credits: candidate.credits, verified: check.verdict === "match"
+    };
+  }
+
+  // Word timing counts only when at least 80% of the lines with text have it;
+  // some entries are labelled word-synced with a handful of timed lines. A line
+  // of several words timed as one block has no word timing either.
+  const MIN_WORD_TIMED_LINES = 0.8;
+
+  function hasWordTiming(lines) {
+    const withText = lines.filter((line) => line.text);
+    const timed = withText.filter((line) => line.words?.length > 1 || (line.words?.length === 1 && splitLineWords(line.text).length === 1));
+    return withText.length > 0 && timed.length / withText.length >= MIN_WORD_TIMED_LINES;
+  }
+
+  // Finishes a parsed line list: with enough word timing the few lines without it
+  // get estimated words, otherwise all of it is treated as line-synced.
+  function settleWordTiming(lines, synced, durationMs = 0) {
+    if (synced && hasWordTiming(lines)) return { lines: estimateWordTimings(lines, durationMs), synced, wordSynced: true };
+    return { lines: lines.map(({ start, end, text }) => ({ start, end, text })), synced, wordSynced: false };
+  }
+
+  // Converts a LastWave response to the internal line model. syncType is not
+  // trusted; word ends may be missing and then last until the next word.
+  function lastwaveToLines(body) {
+    if (!body || typeof body !== "object" || !Array.isArray(body.lines)) return null;
+    const lines = [];
+    for (const item of body.lines) {
+      const text = typeof item?.text === "string" ? item.text.replace(/\s+/g, " ").trim() : "";
+      if (!text) continue;
+      const start = msValue(item.start);
+      const end = msValue(item.end);
+      const timed = (Array.isArray(item.words) ? item.words : [])
+        .map((word) => ({ text: typeof word?.text === "string" ? word.text : "", start: msValue(word?.start), end: msValue(word?.end) }))
+        .filter((word) => word.text.trim() && word.start !== null);
+      const ordered = timed.every((word, index) => !index || word.start >= timed[index - 1].start);
+      const spaced = timed.map((word) => word.text).join("").replace(/\s+/g, " ").trim() === text;
+      const words = [];
+      if (ordered) {
+        timed.forEach((word, index) => {
+          const isLast = index === timed.length - 1;
+          const next = isLast ? end : timed[index + 1].start;
+          const stop = word.end !== null && word.end >= word.start ? word.end : Math.max(word.start, next ?? word.start + 400);
+          const piece = spaced ? word.text : `${word.text.trim()} `;
+          const part = { start: word.start, end: stop, length: Math.max(1, piece.trim().length) };
+          const previous = words[words.length - 1];
+          // Syllables of one word arrive as separate entries without a space.
+          if (previous && /[\p{L}\p{N}'’]$/u.test(previous.text) && /^[\p{L}\p{N}'’]/u.test(piece) && !CJK_PATTERN.test(previous.text + piece)) {
+            previous.text += piece;
+            previous.end = stop;
+            previous.parts.push(part);
+          } else {
+            words.push({ text: piece, start: word.start, end: stop, parts: [part] });
+          }
+        });
+        if (words.length) words[words.length - 1].text = words[words.length - 1].text.trimEnd();
+      }
+      const lead = lines[lines.length - 1];
+      if (item.isBg === true) {
+        if (lead && words.length) lead.background = [...(lead.background || []), ...words];
+        continue;
+      }
+      lines.push(words.length
+        ? { start: words[0].start, end: Math.max(end ?? 0, ...words.map((word) => word.end)), text, words, opposite: false }
+        : { start, end, text });
+    }
+    if (!lines.length) return null;
+    const synced = lines.length > 1 && lines.every((line) => line.start !== null);
+    if (synced) lines.sort((left, right) => left.start - right.start);
+    return settleWordTiming(lines, synced, msValue(body.durationMs) || 0);
   }
 
   // ---------------------------------------------------------------------------
@@ -474,9 +844,376 @@
     });
   }
 
+  const SPICY_TIMEOUT_MS = 5_000;
+  const SPICY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+  const SPICY_NEGATIVE_TTL_MS = 10 * 60 * 1000;
+  const SPICY_STORED_LIMIT = 100;
+  const SPICY_MEMORY_LIMIT = 40;
+
+  // ---------------------------------------------------------------------------
+  // Title-based sources (LRCLIB, lrc.red, LastWave). Their results are checked
+  // against Spotify's lyrics before use, and only accepted lyrics are cached,
+  // already shifted if needed. They share the IndexedDB store under versioned
+  // keys, so entries saved before lyrics were checked are never read again.
+  // ---------------------------------------------------------------------------
+  const APP_VERSION = "2.2.0";
+  const APP_ID = `Popliyric/${APP_VERSION} (https://github.com/RizkiAmar/Popliyric)`;
+  // lrc.red and LastWave ask browser apps to say who they are, with a link and a
+  // way to get in touch, because scripts cannot set a User-Agent.
+  const CLIENT_ID = `Popliyric/${APP_VERSION} (https://github.com/RizkiAmar/Popliyric; contact: https://github.com/RizkiAmar/Popliyric/issues)`;
+  const VERIFIED_CACHE = "v2";
+  // Lyrics that could not be checked, and lines without word timing, are looked
+  // up again after a day.
+  const UNVERIFIED_TTL_MS = 24 * 60 * 60 * 1000;
+  const ISRC_PATTERN = /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/;
+  const REFERENCE_WAIT_MS = 2000;
+  const SOURCE_BUSY = Symbol("busy");
+
+  // Spotify's lyrics as the reference for checks. Waits for them at most two
+  // seconds in total, but uses them later if they arrive after that.
+  function createReference(spotifyTask) {
+    let result = null;
+    let wait = null;
+    spotifyTask.then((lyrics) => { result = lyrics; }, () => {});
+    return async () => {
+      if (result) return result;
+      if (!wait) wait = Promise.race([spotifyTask.catch(() => null), new Promise((resolve) => setTimeout(resolve, REFERENCE_WAIT_MS))]);
+      await wait;
+      return result;
+    };
+  }
+
+  // The requested track's own duration. The player's value may already belong to
+  // the next track by the time a request gets to run.
+  function trackDurationSeconds(track) {
+    return track?.durationMs > 0 ? track.durationMs / 1000 : 0;
+  }
+
+  // Retry-After in seconds or as a date; one minute when missing.
+  function retryDelayMs(response) {
+    const header = response.headers.get("Retry-After");
+    const seconds = Number(header);
+    const wait = header && Number.isFinite(seconds) ? seconds * 1000 : Date.parse(header || "") - Date.now();
+    return (Number.isFinite(wait) && wait > 0 ? wait : 60_000) + Math.random() * 2000;
+  }
+
+  // Logs what was decided and why, never the lyrics.
+  function logCheck(source) {
+    return (candidate, check, accepted) => {
+      const seconds = (value) => `${value >= 0 ? "+" : ""}${(value / 1000).toFixed(2)} s`;
+      const details = [
+        check.textScore === null ? "" : `text ${Math.round(check.textScore * 100)}%`,
+        check.offsetMs === null ? "" : `offset ${seconds(check.offsetMs)}, drift ${seconds(check.driftMs)}, ${check.comparedLines} lines`,
+        check.shiftMs ? `shifted ${seconds(check.shiftMs)}` : ""
+      ].filter(Boolean).join(", ");
+      console.info(`[Popliyric] Lyric check: ${source} ${candidate.id} (${candidate.wordSynced ? "word" : candidate.synced ? "line" : "plain"}): ${check.verdict}, ${check.reason}${details ? ` (${details})` : ""} -> ${accepted ? "accepted" : "rejected"}`);
+    };
+  }
+
+  // The three sources around a store ({ read, write, remove }) and Spotify's ISRC
+  // lookup. fetch is passed in so tests can answer the requests.
+  function createLyricSources({ fetch, store, readIsrc }) {
+    // Memory and IndexedDB cache plus request sharing around one source. request()
+    // returns accepted lyrics, null when there are none, or SOURCE_BUSY when the
+    // source could not answer and nothing should be remembered.
+    function createLyricSource(name, label, request) {
+      const memory = new Map();
+      const inFlight = new Map();
+      const remember = (trackId, entry) => {
+        memory.delete(trackId);
+        memory.set(trackId, entry);
+        while (memory.size > SPICY_MEMORY_LIMIT) memory.delete(memory.keys().next().value);
+      };
+      const load = async (trackId, track, getReference) => {
+        const key = `${VERIFIED_CACHE}:${name}:${trackId}`;
+        const stored = await store.read(key);
+        if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= stored.ttl) {
+          remember(trackId, stored);
+          return stored.data;
+        }
+        if (stored) store.remove(key);
+        store.remove(`${name}:${trackId}`);
+        let data = SOURCE_BUSY;
+        try { data = await request(trackId, track, getReference); } catch (error) {
+          console.warn(`[Popliyric] ${label} request failed:`, error?.name === "AbortError" ? "timed out" : (error?.message || error));
+        }
+        if (data === SOURCE_BUSY) return null;
+        if (!data) {
+          console.info(`[Popliyric] ${label} has no usable lyrics for this track.`);
+          remember(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
+          return null;
+        }
+        const entry = { trackId: key, savedAt: Date.now(), ttl: data.verified && data.wordSynced ? SPICY_CACHE_TTL_MS : UNVERIFIED_TTL_MS, data };
+        remember(trackId, entry);
+        store.write(entry);
+        return data;
+      };
+      return (trackId, track, getReference) => {
+        if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title || !track?.artist) return Promise.resolve(null);
+        const cached = memory.get(trackId);
+        if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
+        if (inFlight.has(trackId)) return inFlight.get(trackId);
+        const task = load(trackId, track, getReference).catch(() => null).finally(() => inFlight.delete(trackId));
+        inFlight.set(trackId, task);
+        return task;
+      };
+    }
+
+    // ---------------------------------------------------------------------------
+    // LRCLIB (lrclib.net): free community lyrics, some with word timing. Looked up
+    // by title, artist, album and duration; the client identifies itself with the
+    // Lrclib-Client header as LRCLIB asks.
+    // ---------------------------------------------------------------------------
+    const LRCLIB_API = "https://lrclib.net/api";
+    const LRCLIB_CREDITS = { writers: [], source: "lrclib", provider: "LRCLIB", providerUrl: "https://lrclib.net", maker: null, uploader: null };
+    const LRCLIB_MAX_CHECKED = 6; // different versions compared per track
+    let lrclibBlockedUntil = 0;
+
+    async function lrclibGet(path, params) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${LRCLIB_API}${path}?${new URLSearchParams(params)}`, {
+          headers: { "Lrclib-Client": APP_ID },
+          signal: controller.signal
+        });
+        if (response.status === 429) {
+          lrclibBlockedUntil = Date.now() + retryDelayMs(response);
+          console.warn("[Popliyric] LRCLIB rate limit reached; trying it again later.");
+          return { status: 429 };
+        }
+        if (response.status === 404) return { status: 404 };
+        if (!response.ok) {
+          console.warn("[Popliyric] LRCLIB responded with HTTP", response.status);
+          return { status: response.status };
+        }
+        if (!/json/i.test(response.headers.get("Content-Type") || "")) return { status: 0 };
+        return { status: 200, body: await response.json() };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    function lrclibRecordToResult(record) {
+      if (!record || typeof record !== "object" || record.instrumental) return null;
+      if (record.hasWordSync && typeof record.lyricsfile === "string") {
+        const parsed = lyricsfileToLines(record.lyricsfile);
+        const settled = parsed && settleWordTiming(parsed.lines, parsed.synced, Number(record.duration) * 1000 || 0);
+        if (settled?.wordSynced) return settled;
+      }
+      if (typeof record.syncedLyrics === "string") {
+        const lines = parseLrc(record.syncedLyrics);
+        if (lines.length > 1) return { lines, synced: true, wordSynced: false };
+      }
+      if (typeof record.plainLyrics === "string") {
+        const lines = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean)
+          .map((text) => ({ start: null, end: null, text }));
+        if (lines.length) return { lines, synced: false, wordSynced: false };
+      }
+      return null;
+    }
+
+    // Matching records as candidates, without the many copies LRCLIB has of the
+    // same lyrics under different albums.
+    function lrclibCandidates(records, track, durationSeconds) {
+      const seen = new Set();
+      const candidates = [];
+      for (const record of records) {
+        const info = { id: `#${record?.id}`, title: record?.trackName, artist: record?.artistName, duration: record?.duration };
+        if (!matchesTrack(info, track, durationSeconds)) continue;
+        const result = lrclibRecordToResult(record);
+        if (!result) continue;
+        const signature = [result.wordSynced, result.synced, result.lines.map((line) => `${line.start}${line.text}`).join("\n")].join("|");
+        if (seen.has(signature)) continue;
+        seen.add(signature);
+        candidates.push({ ...info, ...result, credits: LRCLIB_CREDITS });
+      }
+      const level = (candidate) => (candidate.wordSynced ? 2 : 0) + (candidate.synced ? 1 : 0);
+      return candidates.sort((left, right) => level(right) - level(left)).slice(0, LRCLIB_MAX_CHECKED);
+    }
+
+    const fetchLrclibLyrics = createLyricSource("lrclib", "LRCLIB", async (trackId, track, getReference) => {
+      if (Date.now() < lrclibBlockedUntil) return SOURCE_BUSY;
+      const durationSeconds = trackDurationSeconds(track);
+      const artist = primaryArtist(track.artist);
+      const params = { track_name: track.title, artist_name: artist };
+      if (track.album) params.album_name = track.album;
+      if (durationSeconds) params.duration = String(Math.round(durationSeconds));
+      const choose = async (records) => {
+        const candidates = lrclibCandidates(records, track, durationSeconds);
+        return candidates.length ? chooseVerified(candidates, await getReference(), track, durationSeconds, logCheck("LRCLIB")) : null;
+      };
+
+      const direct = await lrclibGet("/get", params);
+      if (direct.status === 429) return SOURCE_BUSY;
+      const records = direct.status === 200 && direct.body ? [direct.body] : [];
+      // /get returns a single record; search when it has no word timing or was rejected.
+      const first = records[0]?.hasWordSync ? await choose(records) : null;
+      if (first?.wordSynced) return first;
+      const search = await lrclibGet("/search", { track_name: track.title, artist_name: artist });
+      if (search.status === 200 && Array.isArray(search.body)) records.push(...search.body);
+      const chosen = await choose(records);
+      return chosen || (search.status === 429 ? SOURCE_BUSY : null);
+    });
+
+    // ---------------------------------------------------------------------------
+    // lrc.red: word-timed lyrics keyed by ISRC, free to use for apps that identify
+    // themselves and credit it. Asked only when Spicy Lyrics and LRCLIB have no
+    // word timing, to keep the load on the service low. The ISRC comes from
+    // Spotify when available; otherwise lrc.red is searched by title and artist
+    // and at most two matching candidates are tried. Entries with line timing only
+    // are kept as a fallback.
+    // ---------------------------------------------------------------------------
+    const LRCRED_BASE = "https://lrc.red";
+    const LRCRED_CREDITS = { writers: [], source: "lrcred", provider: "lrc.red", providerLabel: "Karaoke lyrics provided by ", providerUrl: "https://lrc.red", maker: null, uploader: null };
+    let lrcredBlockedUntil = 0;
+    async function lrcredFetch(path, asJson) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${LRCRED_BASE}${path}`, { headers: { "X-Client-ID": CLIENT_ID }, signal: controller.signal });
+        if (response.status === 429 || response.status === 503) {
+          lrcredBlockedUntil = Date.now() + retryDelayMs(response);
+          console.warn(`[Popliyric] lrc.red is busy (HTTP ${response.status}); trying it again later.`);
+          return { status: response.status };
+        }
+        if (!response.ok) {
+          if (response.status !== 404) console.warn("[Popliyric] lrc.red responded with HTTP", response.status);
+          return { status: response.status };
+        }
+        return { status: 200, body: asJson ? await response.json() : await response.text() };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const fetchLrcredLyrics = createLyricSource("lrcred", "lrc.red", async (trackId, track, getReference) => {
+      if (Date.now() < lrcredBlockedUntil) return SOURCE_BUSY;
+      const durationSeconds = trackDurationSeconds(track);
+      let best = null;
+      let failed = false;
+      // Reads one entry and keeps it if it is acceptable and better than the last.
+      const tryEntry = async (isrc, info) => {
+        const file = await lrcredFetch(`/s/${encodeURIComponent(isrc)}.lyricsfile.yaml`, false);
+        failed = failed || (file.status !== 200 && file.status !== 404);
+        const parsed = file.status === 200 ? lyricsfileToLines(file.body) : null;
+        if (!parsed?.synced) return;
+        const candidate = { ...info, id: isrc, credits: LRCRED_CREDITS, ...settleWordTiming(parsed.lines, true, durationSeconds * 1000) };
+        const chosen = chooseVerified([candidate], await getReference(), track, durationSeconds, logCheck("lrc.red"));
+        if (chosen && (!best || (chosen.wordSynced && !best.wordSynced))) best = chosen;
+      };
+
+      const isrc = await readIsrc(trackId);
+      // An ISRC names the recording itself, so the entry needs no title match.
+      if (isrc) await tryEntry(isrc, { title: track.title, artist: track.artist, duration: durationSeconds });
+      if (!best?.wordSynced && Date.now() >= lrcredBlockedUntil) {
+        const query = `${track.title} ${primaryArtist(track.artist)}`.trim();
+        const search = await lrcredFetch(`/search.json?q=${encodeURIComponent(query)}`, true);
+        failed = failed || (search.status !== 200 && search.status !== 404);
+        const hits = search.status === 200 && Array.isArray(search.body?.hits) ? search.body.hits : [];
+        const matching = hits
+          .filter((hit) => hit && ISRC_PATTERN.test(String(hit.isrc).toUpperCase()) && hit.isrc.toUpperCase() !== isrc && matchesTrack(hit, track, durationSeconds))
+          .sort((left, right) => Math.abs((left.duration || 0) - durationSeconds) - Math.abs((right.duration || 0) - durationSeconds))
+          .slice(0, 2);
+        for (const hit of matching) {
+          await tryEntry(hit.isrc.toUpperCase(), { title: hit.title, artist: hit.artist, duration: hit.duration });
+          if (best?.wordSynced || Date.now() < lrcredBlockedUntil) break;
+        }
+      }
+      return best || (failed ? SOURCE_BUSY : null);
+    });
+
+    // ---------------------------------------------------------------------------
+    // LastWave Lyrics (clashgram.org): word-timed lyrics without a key, for apps
+    // that identify themselves and credit it. Asked last, and used only for word
+    // timing. Its "tolerance" does not reject other durations, so the duration in
+    // the answer is always checked here.
+    // ---------------------------------------------------------------------------
+    const LASTWAVE_API = "https://clashgram.org/v1/lyrics";
+    const LASTWAVE_CREDITS = { writers: [], source: "lastwave", provider: "Lastwave Lyrics", providerUrl: "https://clashgram.org", maker: null, uploader: null };
+    let lastwaveBlockedUntil = 0;
+
+    async function lastwaveGet(params) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
+      try {
+        const response = await fetch(`${LASTWAVE_API}?${new URLSearchParams(params)}`, { headers: { "X-Client-ID": CLIENT_ID }, signal: controller.signal });
+        if (response.status === 429 || response.status === 503) {
+          lastwaveBlockedUntil = Date.now() + retryDelayMs(response);
+          console.warn(`[Popliyric] LastWave is busy (HTTP ${response.status}); trying it again later.`);
+        } else if (!response.ok && response.status !== 404) {
+          console.warn("[Popliyric] LastWave responded with HTTP", response.status);
+        }
+        return { status: response.status, body: response.status === 200 ? await response.json() : null };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    const fetchLastwaveLyrics = createLyricSource("lastwave", "LastWave", async (trackId, track, getReference) => {
+      if (Date.now() < lastwaveBlockedUntil) return SOURCE_BUSY;
+      const durationSeconds = trackDurationSeconds(track);
+      const check = async (body, byId) => {
+        const info = { id: `#${body?.id}`, title: body?.title, artist: body?.artist, duration: Number(body?.durationMs) / 1000 || 0 };
+        // A Spotify ID already names the track; its title may be written differently.
+        if (!matchesTrack(byId ? { ...track, duration: info.duration } : info, track, durationSeconds)) return null;
+        const parsed = lastwaveToLines(body);
+        if (!parsed?.wordSynced) {
+          console.info(`[Popliyric] LastWave ${info.id} is not word-synced on enough lines.`);
+          return null;
+        }
+        return chooseVerified([{ ...info, ...parsed, credits: LASTWAVE_CREDITS }], await getReference(), track, durationSeconds, logCheck("LastWave"));
+      };
+
+      const byId = await lastwaveGet({ spotify_id: trackId });
+      if (byId.status !== 200 && byId.status !== 404) return SOURCE_BUSY;
+      const first = byId.status === 200 ? await check(byId.body, true) : null;
+      if (first) return first;
+      const params = { title: track.title, artist: primaryArtist(track.artist), tolerance: String(MAX_DURATION_DIFFERENCE_S) };
+      if (durationSeconds) params.duration = String(Math.round(durationSeconds));
+      const byTitle = await lastwaveGet(params);
+      if (byTitle.status !== 200) return byTitle.status === 404 ? null : SOURCE_BUSY;
+      if (byId.body && byTitle.body?.id === byId.body.id) return null;
+      return check(byTitle.body, false);
+    });
+
+    return { lrclib: fetchLrclibLyrics, lrcred: fetchLrcredLyrics, lastwave: fetchLastwaveLyrics };
+  }
+
+  // Fallback chain: word timing from Spicy Lyrics, LRCLIB, lrc.red, LastWave;
+  // then line timing from Spotify, lrc.red, LRCLIB; then plain text from Spotify,
+  // LRCLIB; then track information. Spicy Lyrics, LRCLIB and Spotify are asked at
+  // once so a slow source does not delay the others; lrc.red and LastWave only
+  // when the sources before them have no word timing that passes the check.
+  // Failures stay invisible and are only logged.
+  async function resolveLyrics({ trackId, track, spicyTask, spotifyTask, sources }) {
+    const getReference = createReference(spotifyTask);
+    const ask = (source) => trackId && track ? source(trackId, track, getReference) : Promise.resolve(null);
+    const lrclibTask = ask(sources.lrclib);
+    const from = (result) => ({ lines: result.lines, synced: result.synced, wordSynced: result.wordSynced, credits: result.credits, source: result.credits.source });
+
+    const spicy = await spicyTask;
+    if (spicy?.lines?.length) {
+      return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
+    }
+    const lrclib = await lrclibTask;
+    if (lrclib?.wordSynced) return from(lrclib);
+    const lrcred = await ask(sources.lrcred);
+    if (lrcred?.wordSynced) return from(lrcred);
+    const lastwave = await ask(sources.lastwave);
+    if (lastwave?.wordSynced) return from(lastwave);
+
+    const spotify = { ...(await spotifyTask), wordSynced: false, credits: null, source: "spotify" };
+    if (spotify.lines.length && spotify.synced) return spotify;
+    if (lrcred) return from(lrcred);
+    if (lrclib?.synced) return from(lrclib);
+    if (spotify.lines.length) return spotify;
+    return lrclib ? from(lrclib) : spotify;
+  }
+
   // Node (unit tests): expose the pure parsers and stop before touching the DOM.
   if (typeof window === "undefined" && typeof module === "object" && module && module.exports) {
-    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings, planDuets };
+    module.exports = { parseSpicyLyrics, describeResponseShape, SPICY_PROVIDER_LABELS, parseYamlSubset, lyricsfileToLines, parseLrc, normalizeTitle, primaryArtist, matchesTrack, estimateSyllables, splitLineWords, estimateWordTimings, planDuets, versionTags, matchesTrackStrictly, compareLyrics, shiftLyrics, chooseVerified, hasWordTiming, lastwaveToLines, createLyricSources, resolveLyrics };
     return;
   }
 
@@ -486,11 +1223,6 @@
   // Spotify's line-synced lyrics only.
   const SPICY_PUBLISHABLE_KEY = "sl_pk_0ZVkYkZz2K6AfeM4VzGY2AqPrRbYBwm1BWCSQJjZRi8";
   const SPICY_API = "https://api.spicylyrics.org/v1/lyrics/";
-  const SPICY_TIMEOUT_MS = 5_000;
-  const SPICY_CACHE_TTL_MS = 30 * 24 * 60 * 60 * 1000;
-  const SPICY_NEGATIVE_TTL_MS = 10 * 60 * 1000;
-  const SPICY_STORED_LIMIT = 100;
-  const SPICY_MEMORY_LIMIT = 40;
   const DEFAULT_ACCENT = "#7c8493";
   const DEFAULT_SURFACE = "#17191f";
   const PILL_SIZE = { width: 390, height: 82 };
@@ -651,7 +1383,7 @@
     const artist = safeText(labelMatch?.[2] || artistElement?.textContent || (pageHasTrackTitle ? pageTitle[1] : ""), "");
     const artwork = nowPlayingWidget?.querySelector('img')?.src || "";
     if (!uri && !title) return null;
-    return { uri, title, artist, album: "", artwork: normalizeImage(artwork) };
+    return { uri, title, artist, album: "", durationMs: 0, artwork: normalizeImage(artwork) };
   }
 
   function trackFromItem(item) {
@@ -666,6 +1398,7 @@
       title: safeText(item.name || metadata.title || metadata.track_title, ""),
       artist: artists || safeText(metadata.artist_name || metadata.artist, ""),
       album: safeText(album.name || metadata.album_title || metadata.album_name, ""),
+      durationMs: Number(item.duration?.milliseconds || metadata.duration) || 0,
       artwork: normalizeImage(
         album.images?.[0]?.url || metadata.image_url || metadata.image_xlarge_url || metadata.image_large_url || ""
       )
@@ -701,6 +1434,7 @@
       title: firstValue("title"),
       artist: firstValue("artist"),
       album: firstValue("album"),
+      durationMs: related.map((candidate) => candidate.durationMs).find((value) => value > 0) || 0,
       artwork: firstValue("artwork")
     };
   }
@@ -942,167 +1676,15 @@
     return task;
   }
 
-  // ---------------------------------------------------------------------------
-  // LRCLIB (lrclib.net): free community lyrics, many with word timing. Looked
-  // up by title, artist, album and duration (LRCLIB matches within 2 s); the
-  // client identifies itself with the Lrclib-Client header as LRCLIB asks.
-  // Results share the IndexedDB cache under an "lrclib:" key.
-  // ---------------------------------------------------------------------------
-  const LRCLIB_API = "https://lrclib.net/api";
-  const LRCLIB_CLIENT = "Popliyric/2.2.0 (https://github.com/RizkiAmar/Popliyric)";
-  const LRCLIB_CREDITS = { writers: [], source: "lrclib", provider: "LRCLIB", providerUrl: "https://lrclib.net", maker: null, uploader: null };
-  const LRCLIB_LINE_TTL_MS = 24 * 60 * 60 * 1000;
-  const lrclibMemory = new Map();
-  const lrclibInFlight = new Map();
-  let lrclibBlockedUntil = 0;
-
-  function rememberLrclib(trackId, entry) {
-    lrclibMemory.delete(trackId);
-    lrclibMemory.set(trackId, entry);
-    while (lrclibMemory.size > SPICY_MEMORY_LIMIT) lrclibMemory.delete(lrclibMemory.keys().next().value);
-  }
-
-  async function lrclibGet(path, params) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
-    try {
-      const response = await fetch(`${LRCLIB_API}${path}?${new URLSearchParams(params)}`, {
-        headers: { "Lrclib-Client": LRCLIB_CLIENT },
-        signal: controller.signal
-      });
-      if (response.status === 429) {
-        const retryAfter = Number(response.headers.get("Retry-After"));
-        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
-        lrclibBlockedUntil = Date.now() + wait + Math.random() * 2000;
-        console.warn("[Popliyric] LRCLIB rate limit reached; trying it again later.");
-        return { status: 429 };
-      }
-      if (response.status === 404) return { status: 404 };
-      if (!response.ok) {
-        console.warn("[Popliyric] LRCLIB responded with HTTP", response.status);
-        return { status: response.status };
-      }
-      if (!/json/i.test(response.headers.get("Content-Type") || "")) return { status: 0 };
-      return { status: 200, body: await response.json() };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  // Best record: same title and artist, duration within 2 s, preferring word
-  // timing, then line timing, then plain text.
-  function pickLrclibRecord(records, track, durationSeconds) {
-    return records
-      .filter((record) => record && typeof record === "object" && !record.instrumental &&
-        matchesTrack({ title: record.trackName, artist: record.artistName, duration: record.duration }, track, durationSeconds))
-      .map((record) => ({
-        record,
-        score: (record.hasWordSync ? 4 : 0) + (record.syncedLyrics ? 2 : 0) + (record.plainLyrics ? 1 : 0) -
-          (durationSeconds && Number.isFinite(record.duration) ? Math.abs(record.duration - durationSeconds) / 10 : 0)
-      }))
-      .sort((left, right) => right.score - left.score)[0]?.record || null;
-  }
-
-  function lrclibRecordToResult(record) {
-    if (!record || typeof record !== "object" || record.instrumental) return null;
-    if (record.hasWordSync && typeof record.lyricsfile === "string") {
-      const parsed = lyricsfileToLines(record.lyricsfile);
-      if (parsed?.wordSynced) return { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCLIB_CREDITS };
-    }
-    if (typeof record.syncedLyrics === "string") {
-      const lines = parseLrc(record.syncedLyrics);
-      if (lines.length > 1) return { lines, synced: true, wordSynced: false, credits: LRCLIB_CREDITS };
-    }
-    if (typeof record.plainLyrics === "string") {
-      const lines = record.plainLyrics.split(/\r?\n/).map((text) => text.trim()).filter(Boolean)
-        .map((text) => ({ start: null, end: null, text }));
-      if (lines.length) return { lines, synced: false, wordSynced: false, credits: LRCLIB_CREDITS };
-    }
-    return null;
-  }
-
-  async function requestLrclibLyrics(trackId, track) {
-    const key = `lrclib:${trackId}`;
-    const stored = await readStoredSpicy(key);
-    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
-      rememberLrclib(trackId, stored);
-      return stored.data;
-    }
-    if (stored) deleteStoredSpicy(key);
-    if (Date.now() < lrclibBlockedUntil) return null;
-
-    const durationMs = Number(Player.getDuration?.());
-    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
-    const artist = primaryArtist(track.artist);
-    try {
-      const params = { track_name: track.title, artist_name: artist };
-      if (track.album) params.album_name = track.album;
-      if (durationSeconds) params.duration = String(durationSeconds);
-      const direct = await lrclibGet("/get", params);
-      if (direct.status === 429) return null;
-      let record = direct.status === 200 ? direct.body : null;
-      // /get returns a single record that may lack word timing; search for a better one.
-      if (!record?.hasWordSync) {
-        const search = await lrclibGet("/search", { track_name: track.title, artist_name: artist });
-        if (search.status === 429 && !record) return null;
-        if (search.status === 200 && Array.isArray(search.body)) {
-          record = pickLrclibRecord(record ? [record, ...search.body] : search.body, track, durationSeconds) || record;
-        }
-      }
-      const data = lrclibRecordToResult(record);
-      if (!data) {
-        console.info("[Popliyric] LRCLIB has no lyrics for this track.");
-        rememberLrclib(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
-        return null;
-      }
-      // Word-synced results last 30 days; others are rechecked daily in case word timing is added.
-      const entry = { trackId: key, savedAt: Date.now(), ttl: data.wordSynced ? SPICY_CACHE_TTL_MS : LRCLIB_LINE_TTL_MS, data };
-      rememberLrclib(trackId, entry);
-      writeStoredSpicy(entry);
-      return data;
-    } catch (error) {
-      console.warn("[Popliyric] LRCLIB request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
-      return null;
-    }
-  }
-
-  function fetchLrclibLyrics(trackId, track) {
-    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title || !track?.artist) return Promise.resolve(null);
-    const cached = lrclibMemory.get(trackId);
-    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
-    if (lrclibInFlight.has(trackId)) return lrclibInFlight.get(trackId);
-    const task = requestLrclibLyrics(trackId, track).catch(() => null).finally(() => lrclibInFlight.delete(trackId));
-    lrclibInFlight.set(trackId, task);
-    return task;
-  }
-
-  // ---------------------------------------------------------------------------
-  // lrc.red: word-timed lyrics keyed by ISRC ("free to read and to download, no
-  // account"; no published rate limits). Asked only when Spicy Lyrics and
-  // LRCLIB have no word timing, to keep the load on the service low. The ISRC
-  // comes from Spotify when available; otherwise lrc.red is searched by title
-  // and artist and at most two matching candidates are tried.
-  // ---------------------------------------------------------------------------
-  const LRCRED_BASE = "https://lrc.red";
-  const LRCRED_CREDITS = { writers: [], source: "lrcred", provider: "lrc.red", providerLabel: "Karaoke lyrics provided by ", providerUrl: "https://lrc.red", maker: null, uploader: null };
-  const ISRC_PATTERN = /^[A-Z]{2}[A-Z0-9]{3}\d{7}$/;
-  const lrcredMemory = new Map();
-  const lrcredInFlight = new Map();
-  let lrcredBlockedUntil = 0;
   // Some Spotify builds answer the Web API without external_ids; after one such
   // answer the ISRC lookup is skipped for the rest of the session.
   let isrcWebApiUsable = true;
 
-  function rememberLrcred(trackId, entry) {
-    lrcredMemory.delete(trackId);
-    lrcredMemory.set(trackId, entry);
-    while (lrcredMemory.size > SPICY_MEMORY_LIMIT) lrcredMemory.delete(lrcredMemory.keys().next().value);
-  }
-
   // The recording's ISRC from Spotify's track metadata, or from Spotify's own
   // Web API through Spicetify (external_ids.isrc); empty when unavailable.
   async function readIsrc(trackId) {
-    const metadata = Player.data?.item?.metadata || {};
+    const item = Player.data?.item;
+    const metadata = item?.uri === `spotify:track:${trackId}` ? item.metadata || {} : {};
     for (const [key, value] of Object.entries(metadata)) {
       const candidate = typeof value === "string" ? value.trim().toUpperCase() : "";
       if (/isrc/i.test(key) && ISRC_PATTERN.test(candidate)) return candidate;
@@ -1118,115 +1700,20 @@
     return "";
   }
 
-  async function lrcredFetch(path, asJson) {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), SPICY_TIMEOUT_MS);
-    try {
-      const response = await fetch(`${LRCRED_BASE}${path}`, { signal: controller.signal });
-      if (response.status === 429 || response.status === 503) {
-        const retryAfter = Number(response.headers.get("Retry-After"));
-        const wait = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 60_000;
-        lrcredBlockedUntil = Date.now() + wait + Math.random() * 2000;
-        console.warn(`[Popliyric] lrc.red is busy (HTTP ${response.status}); trying it again later.`);
-        return { status: response.status };
-      }
-      if (!response.ok) return { status: response.status };
-      return { status: 200, body: asJson ? await response.json() : await response.text() };
-    } finally {
-      clearTimeout(timer);
-    }
-  }
+  const lyricSources = createLyricSources({
+    fetch: (...request) => fetch(...request),
+    store: { read: readStoredSpicy, write: writeStoredSpicy, remove: deleteStoredSpicy },
+    readIsrc
+  });
 
-  async function lrcredWordLyrics(isrc) {
-    if (!ISRC_PATTERN.test(isrc) || Date.now() < lrcredBlockedUntil) return null;
-    const file = await lrcredFetch(`/s/${encodeURIComponent(isrc)}.lyricsfile.yaml`, false);
-    if (file.status !== 200) return null;
-    const parsed = lyricsfileToLines(file.body);
-    return parsed?.wordSynced ? { lines: parsed.lines, synced: true, wordSynced: true, credits: LRCRED_CREDITS } : null;
-  }
-
-  async function requestLrcredLyrics(trackId, track) {
-    const key = `lrcred:${trackId}`;
-    const stored = await readStoredSpicy(key);
-    if (stored?.data?.lines?.length && Date.now() - stored.savedAt <= (stored.ttl || SPICY_CACHE_TTL_MS)) {
-      rememberLrcred(trackId, stored);
-      return stored.data;
-    }
-    if (stored) deleteStoredSpicy(key);
-    if (Date.now() < lrcredBlockedUntil) return null;
-
-    const durationMs = Number(Player.getDuration?.());
-    const durationSeconds = Number.isFinite(durationMs) && durationMs > 0 ? Math.round(durationMs / 1000) : 0;
-    try {
-      const isrc = await readIsrc(trackId);
-      let data = isrc ? await lrcredWordLyrics(isrc) : null;
-      if (!data && Date.now() >= lrcredBlockedUntil) {
-        const query = `${track.title} ${primaryArtist(track.artist)}`.trim();
-        const search = await lrcredFetch(`/search.json?q=${encodeURIComponent(query)}`, true);
-        const hits = search.status === 200 && Array.isArray(search.body?.hits) ? search.body.hits : [];
-        const candidates = hits
-          .filter((hit) => hit && typeof hit.isrc === "string" && hit.isrc.toUpperCase() !== isrc && matchesTrack(hit, track, durationSeconds))
-          .sort((left, right) => Math.abs((left.duration || 0) - durationSeconds) - Math.abs((right.duration || 0) - durationSeconds))
-          .slice(0, 2);
-        for (const hit of candidates) {
-          data = await lrcredWordLyrics(hit.isrc.toUpperCase());
-          if (data || Date.now() < lrcredBlockedUntil) break;
-        }
-      }
-      if (!data) {
-        console.info("[Popliyric] lrc.red has no word-synced lyrics for this track.");
-        rememberLrcred(trackId, { trackId: key, savedAt: Date.now(), ttl: SPICY_NEGATIVE_TTL_MS, data: null });
-        return null;
-      }
-      const entry = { trackId: key, savedAt: Date.now(), ttl: SPICY_CACHE_TTL_MS, data };
-      rememberLrcred(trackId, entry);
-      writeStoredSpicy(entry);
-      return data;
-    } catch (error) {
-      console.warn("[Popliyric] lrc.red request failed:", error?.name === "AbortError" ? "timed out" : (error?.message || error));
-      return null;
-    }
-  }
-
-  function fetchLrcredLyrics(trackId, track) {
-    if (!/^[A-Za-z0-9]{22}$/.test(trackId || "") || !track?.title) return Promise.resolve(null);
-    const cached = lrcredMemory.get(trackId);
-    if (cached && Date.now() - cached.savedAt <= cached.ttl) return Promise.resolve(cached.data);
-    if (lrcredInFlight.has(trackId)) return lrcredInFlight.get(trackId);
-    const task = requestLrcredLyrics(trackId, track).catch(() => null).finally(() => lrcredInFlight.delete(trackId));
-    lrcredInFlight.set(trackId, task);
-    return task;
-  }
-
-  // Fallback chain: Spicy Lyrics (word) -> LRCLIB (word) -> lrc.red (word) ->
-  // Spotify (line) -> LRCLIB (line) -> Spotify (unsynchronized) -> LRCLIB
-  // (plain) -> track information. Spicy Lyrics, LRCLIB and Spotify are asked at
-  // once so a slow source does not delay the others; lrc.red only when the
-  // first two have no word timing. Failures stay invisible and are only logged.
-  async function fetchBestLyrics(uri) {
+  function fetchBestLyrics(uri) {
     const trackId = /^spotify:track:([A-Za-z0-9]{22})$/.exec(uri || "")?.[1];
     const track = state.track && state.track.uri === uri ? { ...state.track } : null;
-    const spotifyTask = fetchLyrics(uri).catch(() => ({ lines: [], synced: false }));
-    const spicyTask = trackId ? fetchSpicyLyrics(trackId) : Promise.resolve(null);
-    const lrclibTask = trackId && track ? fetchLrclibLyrics(trackId, track) : Promise.resolve(null);
-    const fromLrclib = (result) => ({ lines: result.lines, synced: result.synced, wordSynced: result.wordSynced, credits: result.credits, source: "lrclib" });
-
-    const spicy = await spicyTask;
-    if (spicy?.lines?.length) {
-      return { lines: spicy.lines, synced: true, wordSynced: true, credits: spicy.credits, source: "spicy" };
-    }
-    const lrclib = await lrclibTask;
-    if (lrclib?.wordSynced) return fromLrclib(lrclib);
-    const lrcred = trackId && track ? await fetchLrcredLyrics(trackId, track) : null;
-    if (lrcred?.wordSynced) {
-      return { lines: lrcred.lines, synced: true, wordSynced: true, credits: lrcred.credits, source: "lrcred" };
-    }
-    const spotify = await spotifyTask;
-    if (spotify.lines.length && spotify.synced) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
-    if (lrclib?.synced) return fromLrclib(lrclib);
-    if (spotify.lines.length) return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
-    if (lrclib?.lines?.length) return fromLrclib(lrclib);
-    return { ...spotify, wordSynced: false, credits: null, source: "spotify" };
+    return resolveLyrics({
+      trackId, track, sources: lyricSources,
+      spotifyTask: fetchLyrics(uri).catch(() => ({ lines: [], synced: false })),
+      spicyTask: trackId ? fetchSpicyLyrics(trackId) : Promise.resolve(null)
+    });
   }
 
   function cancelWipeAnimation() {
@@ -2225,6 +2712,7 @@
       title: incoming.title || current?.title || "",
       artist: incoming.artist || current?.artist || "",
       album: incoming.album || current?.album || "",
+      durationMs: incoming.durationMs || current?.durationMs || 0,
       artwork: incoming.artwork || current?.artwork || ""
     };
   }
