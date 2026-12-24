@@ -1,6 +1,8 @@
 # Changelog
 
-## [Unreleased]
+## [2.3.0] - 2026-12-25
+
+Lyrics from community sources are checked before they are shown. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
 
 ### Added
 

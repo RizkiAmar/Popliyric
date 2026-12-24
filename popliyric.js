@@ -856,7 +856,7 @@
   // already shifted if needed. They share the IndexedDB store under versioned
   // keys, so entries saved before lyrics were checked are never read again.
   // ---------------------------------------------------------------------------
-  const APP_VERSION = "2.2.0";
+  const APP_VERSION = "2.3.0";
   const APP_ID = `Popliyric/${APP_VERSION} (https://github.com/RizkiAmar/Popliyric)`;
   // lrc.red and LastWave ask browser apps to say who they are, with a link and a
   // way to get in touch, because scripts cannot set a User-Agent.
