@@ -8,6 +8,7 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 - **Expanded view:** large artwork, a **Next** chip showing the upcoming track, a glass **Lyrics** panel that follows the current line, and a bottom bar with title, artist, Previous, Play/Pause, Next, and playback progress.
 - **Word-by-word lyrics** (karaoke): when word-timed lyrics are available, each word fills from left to right as it is sung, in both the pill and the expanded view. Background vocals appear as a smaller line in the expanded view, and lines sung by a second voice are aligned to the right.
 - **Estimated word timing** for lyrics that only have line timing: each line's time is spread over its words so they still fill from left to right. It is an approximation, noted in the credits; switch it off or on with the **≈** button in the Lyrics panel.
+- **Overlapping singers**: when a second line starts while the first is still being sung, both stay on screen, the earlier line on the left and the newer one on the right, each filling word by word. This needs word-timed lyrics whose lines overlap by at least half a second.
 - The word being sung lifts slightly and settles once it ends (not with the system **reduce motion** setting).
 - Unsynchronized lyrics are shown without a highlight.
 - Title and artist when no lyrics are available.

@@ -1,5 +1,12 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- Overlapping singers: when a line starts at least half a second before the previous one ends, both stay on screen and fill word by word. In the pill the earlier line sits above on the left and the newer one below on the right; the expanded view shows them in two columns. The line that finishes first dims, and a third line replaces the one that ends first.
+- Unit tests for the overlap layout.
+
 ## [2.1.0] - Unreleased
 
 Word-by-word lyrics. Tested with Spotify 1.2.92.148 and Spicetify 2.46.7 on Windows.
