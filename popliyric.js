@@ -501,6 +501,10 @@
   const PILL_WIDTH_KEY = "popliyric:pill-width";
   // Estimated word timing for line-synced lyrics; on unless the viewer turns it off.
   const ESTIMATE_KEY = "popliyric:estimate-words";
+  // Compact background: the album artwork, blurred and dimmed.
+  const PILL_ART_BLUR_PX = 18; // at the default 390px width
+  const PILL_ART_BRIGHTNESS = 0.45;
+  const PILL_ART_MAX_LEVEL = 75; // 0-255; very bright covers are dimmed further to stay below this
   const DEFAULT_PALETTE =["#46535c", "#2f3d47", "#1f2a32"];
   const COLLAPSE_BUTTON = (extraClass) => `<button type="button" class="island-button ${extraClass}" data-action="toggle-view" data-expanded="true" aria-label="Collapse lyrics" title="Collapse lyrics"><svg viewBox="0 0 16 16" aria-hidden="true" focusable="false"><path d="M3.25 10L8 5.25 12.75 10" /></svg></button>`;
   const ART_PLACEHOLDER =`<svg class="art-placeholder" viewBox="0 0 24 24" aria-hidden="true" focusable="false"><path d="M9 18V6l10-2v12"/><circle cx="6.5" cy="18" r="2.5"/><circle cx="16.5" cy="16" r="2.5"/></svg>`;
@@ -1722,10 +1726,73 @@
     island.style.setProperty("--c3", third);
   }
 
+  // Paints the blurred, dimmed artwork once into a small canvas that CSS stretches
+  // over the pill, so no blur has to be recomputed while the pill animates.
+  function paintPillArt(canvas, image) {
+    const size = 128;
+    canvas.width = canvas.height = size;
+    const context = canvas.getContext("2d", { willReadFrequently: true });
+    if (!context) return false;
+    const blur = PILL_ART_BLUR_PX * size / PILL_SIZE.width;
+    const bleed = blur * 2; // keeps the blur's transparent edge outside the canvas
+    context.filter = `blur(${blur.toFixed(2)}px)`;
+    context.drawImage(image, -bleed, -bleed, size + bleed * 2, size + bleed * 2);
+    context.filter = "none";
+    // Only the middle band of the square is visible in the wide pill.
+    const rows = Math.ceil(size * PILL_SIZE.height / PILL_SIZE.width);
+    const pixels = context.getImageData(0, Math.floor((size - rows) / 2), size, rows).data;
+    let level = 0;
+    for (let index = 0; index < pixels.length; index += 4) {
+      level += 0.2126 * pixels[index] + 0.7152 * pixels[index + 1] + 0.0722 * pixels[index + 2];
+    }
+    level /= pixels.length / 4;
+    const brightness = Math.min(PILL_ART_BRIGHTNESS, PILL_ART_MAX_LEVEL / Math.max(1, level));
+    context.fillStyle = `rgba(0, 0, 0, ${1 - brightness})`;
+    context.fillRect(0, 0, size, size);
+    return true;
+  }
+
+  // Without usable artwork the pill keeps its gradient from the palette.
+  function applyPillArt(url) {
+    const backdrop = state.pipWindow?.document.getElementById("pill-backdrop");
+    if (!backdrop) return;
+    const clear = () => {
+      backdrop.replaceChildren();
+      backdrop.classList.remove("has-art");
+    };
+    if (!url) {
+      clear();
+      return;
+    }
+    const isCurrent = () => state.artworkUrl === url && backdrop.isConnected;
+    const image = new Image();
+    image.crossOrigin = "anonymous";
+    image.onload = () => {
+      if (!isCurrent()) return;
+      const canvas = backdrop.ownerDocument.createElement("canvas");
+      let painted = false;
+      try { painted = paintPillArt(canvas, image); } catch (error) {
+        console.warn("[Popliyric] Album background failed:", error?.message || error);
+      }
+      if (!painted) {
+        clear();
+        return;
+      }
+      // The new background fades in over the previous one, which is then removed.
+      const previous = [...backdrop.children];
+      canvas.addEventListener("animationend", () => previous.forEach((old) => old.remove()), { once: true });
+      backdrop.append(canvas);
+      backdrop.classList.add("has-art");
+    };
+    image.onerror = () => { if (isCurrent()) clear(); };
+    image.src = url;
+  }
+
   function applyArtworkColor(url) {
     const win = state.pipWindow;
     if (!win || win.closed) return;
     const island = win.document.getElementById("island");
+    applyPillArt(url);
     if (!url) {
       applyPalette(island, null);
       island.style.setProperty("--surface", DEFAULT_SURFACE);
@@ -2349,6 +2416,11 @@
           .collapsed-view { position: absolute; inset: 0; cursor: grab; user-select: none; animation: fade-in .2s ease; }
           @keyframes fade-in { from { opacity: 0; } }
           .collapsed-view:active { cursor: grabbing; }
+          /* Blurred album artwork behind the pill, with the same soft light behind the
+             vinyl as the gradient underneath, which shows when there is no artwork. */
+          .pill-backdrop { position: absolute; inset: 0; z-index: 0; overflow: hidden; pointer-events: none; }
+          .pill-backdrop canvas { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; animation: fade-in .5s ease; }
+          .pill-backdrop.has-art::after { content: ""; position: absolute; inset: 0; background: radial-gradient(circle at 84px 50%, color-mix(in srgb, color-mix(in srgb, var(--c1), white 35%) 55%, transparent) 0, color-mix(in srgb, var(--c1) 0%, transparent) 62px); box-shadow: inset 0 1px #ffffff1f; }
           /* Compact player: 390 x 82; artwork is as tall as the window. */
           .pill-cover { position: absolute; z-index: 2; left: 0; top: 0; width: 82px; height: 82px; box-shadow: 5px 0 12px #0006; }
           .vinyl-pill { z-index: 1; left: 50px; top: 7px; width: 68px; height: 68px; box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .2), 0 0 0 1px rgba(0, 0, 0, .4), 0 3px 12px rgba(0, 0, 0, .55), 0 0 10px rgba(255, 255, 255, .08); }
@@ -2478,6 +2550,7 @@
       <body>
         <main id="island" data-mode="lyrics" aria-label="Popliyric player">
           <section id="collapsed-view" class="collapsed-view" title="Drag to move">
+            <div id="pill-backdrop" class="pill-backdrop" aria-hidden="true"></div>
             <span class="vinyl vinyl-pill" aria-hidden="true"><span class="vinyl-label"><img id="small-label" data-artwork alt=""></span></span>
             <span class="art-frame pill-cover">${ART_PLACEHOLDER}<img id="small-cover" data-artwork alt="Album artwork"></span>
             <div class="collapsed-copy">

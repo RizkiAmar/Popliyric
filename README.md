@@ -12,7 +12,7 @@ Popliyric is a Spicetify extension that opens a compact, floating lyric player i
 - The word being sung lifts slightly and settles once it ends (not with the system **reduce motion** setting).
 - Unsynchronized lyrics are shown without a highlight.
 - Title and artist when no lyrics are available.
-- A background gradient built from two or three colors of the album artwork, kept dark enough for readable white text.
+- The pill's background is the album artwork, blurred and dimmed so white text stays readable. Without usable artwork it falls back to a dark gradient.
 - Respects the system **reduce motion** setting (the vinyl stops spinning and transitions are skipped).
 
 ## Install from Spicetify Marketplace
