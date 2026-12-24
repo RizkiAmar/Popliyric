@@ -949,7 +949,7 @@
   // Results share the IndexedDB cache under an "lrclib:" key.
   // ---------------------------------------------------------------------------
   const LRCLIB_API = "https://lrclib.net/api";
-  const LRCLIB_CLIENT = "Popliyric/2.1.0 (https://github.com/RizkiAmar/Popliyric)";
+  const LRCLIB_CLIENT = "Popliyric/2.2.0 (https://github.com/RizkiAmar/Popliyric)";
   const LRCLIB_CREDITS = { writers: [], source: "lrclib", provider: "LRCLIB", providerUrl: "https://lrclib.net", maker: null, uploader: null };
   const LRCLIB_LINE_TTL_MS = 24 * 60 * 60 * 1000;
   const lrclibMemory = new Map();
